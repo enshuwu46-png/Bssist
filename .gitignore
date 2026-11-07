@@ -7,3 +7,5 @@ DerivedData/
 *.iconset/
 Bssist.app/
 Bssist.app.zip
+Bssist.dmg
+dmg_staging/
