@@ -52,7 +52,7 @@ final class YouTubeAPIService {
             return extractVideoID(from: trimmed) != nil
         }
         // Standalone 11-char YouTube ID (excluding Bilibili BV/av IDs)
-        if !lower.hasPrefix("bv") && !lower.hasPrefix("av"),
+        if !lower.hasPrefix("bv") && !lower.hasPrefix("av") && !lower.contains("bilibili.com") && !lower.contains("b23.tv"),
            trimmed.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil {
             return true
         }
@@ -63,7 +63,7 @@ final class YouTubeAPIService {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let patterns = [
-            #"(?:v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})"#,
+            #"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})"#,
             #"^([A-Za-z0-9_-]{11})$"#
         ]
 
@@ -94,7 +94,7 @@ final class YouTubeAPIService {
             return merged
         }
 
-        // Fallback to yt-dlp if installed on system
+        // Non-blocking fallback to yt-dlp if installed on system
         if let ytdlpResult = try? await resolveWithYtDlp(videoID: videoID) {
             return ytdlpResult
         }
@@ -106,6 +106,7 @@ final class YouTubeAPIService {
         let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = 12
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(profile.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
@@ -187,9 +188,7 @@ final class YouTubeAPIService {
             let contentLength: Int64? = (fmt["contentLength"] as? String).flatMap(Int64.init)
             let isMP4 = mimeType.contains("mp4")
 
-            // Skip WebM/VP9 unless ffmpeg is installed OR no MP4 exists for 8K/4K
             if mimeType.hasPrefix("audio/") {
-                // Prefer AAC mp4a for native AVFoundation compatibility
                 if isMP4 || hasFFmpeg {
                     let codecid = isMP4 ? 7 : 13
                     audioCandidates.append(
@@ -212,7 +211,6 @@ final class YouTubeAPIService {
                 let qualityLabelRaw = (fmt["qualityLabel"] as? String ?? "").uppercased()
                 let isHDR = qualityLabelRaw.contains("HDR")
 
-                // Check if this is a progressive video+audio format (e.g. itag 18 / 22)
                 let isProgressive = mimeType.contains("mp4a")
                 if isProgressive, isMP4, height > 0 {
                     let (qn, label) = mapYouTubeTier(height: height, fps: fps, isHDR: isHDR)
@@ -221,7 +219,6 @@ final class YouTubeAPIService {
                 }
 
                 guard height > 0 else { continue }
-                // Determine codec priority: MP4 avc1 (7) > MP4 hvc1/hev1 (12) > WebM/AV1 (13)
                 let codecid: Int
                 if isMP4 && mimeType.contains("avc1") {
                     codecid = 7
@@ -231,7 +228,6 @@ final class YouTubeAPIService {
                     codecid = 13
                 }
 
-                // If neither MP4 nor ffmpeg is available, only keep MP4 streams so native AVFoundation muxing succeeds
                 if codecid == 13 && !hasFFmpeg {
                     continue
                 }
@@ -342,7 +338,7 @@ final class YouTubeAPIService {
         return (16, "360P")
     }
 
-    // MARK: - Optional yt-dlp Fallback
+    // MARK: - Non-blocking yt-dlp Fallback
 
     private func resolveWithYtDlp(videoID: String) async throws -> (BiliVideoInfo, [BiliQualityOption])? {
         guard let ytdlpPath = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp"].first(where: {
@@ -351,17 +347,23 @@ final class YouTubeAPIService {
             return nil
         }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ytdlpPath)
-        process.arguments = ["-J", "--no-playlist", "https://www.youtube.com/watch?v=\(videoID)"]
-        let outPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = Pipe()
-        try process.run()
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0,
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let data: Data = try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: ytdlpPath)
+            process.arguments = ["-J", "--no-playlist", "https://www.youtube.com/watch?v=\(videoID)"]
+            let outPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = Pipe()
+            try process.run()
+            let outputData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw URLError(.cannotParseResponse)
+            }
+            return outputData
+        }.value
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let formats = json["formats"] as? [[String: Any]] else {
             return nil
         }

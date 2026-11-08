@@ -3,7 +3,7 @@ import AVFoundation
 import AppKit
 import Darwin
 
-// MARK: - Lock-Free Progress Tracker
+// MARK: - Lock-Free Progress & Byte Telemetry Tracker
 
 private final class TransferProgressTracker: @unchecked Sendable {
     private var lock = os_unfair_lock_s()
@@ -12,12 +12,12 @@ private final class TransferProgressTracker: @unchecked Sendable {
     private var windowBytes: Int64 = 0
     private var lastReportTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var smoothedSpeedBps: Double = 0
-    private let onUpdate: @Sendable (Double, Double) -> Void
+    private let onUpdate: @Sendable (Double, Double, Int64, Int64) -> Void
 
     init(
         totalExpectedBytes: Int64,
         initialCompletedBytes: Int64 = 0,
-        onUpdate: @escaping @Sendable (Double, Double) -> Void
+        onUpdate: @escaping @Sendable (Double, Double, Int64, Int64) -> Void
     ) {
         self.totalExpectedBytes = max(1, totalExpectedBytes)
         self.completedBytes = max(0, initialCompletedBytes)
@@ -27,37 +27,54 @@ private final class TransferProgressTracker: @unchecked Sendable {
     func addCompletedBaseline(_ bytes: Int64) {
         var fraction: Double = 0
         var speed: Double = 0
+        var comp: Int64 = 0
+        var tot: Int64 = 0
+
         os_unfair_lock_lock(&lock)
         completedBytes += bytes
-        fraction = min(1.0, Double(completedBytes) / Double(totalExpectedBytes))
+        comp = min(totalExpectedBytes, completedBytes)
+        tot = totalExpectedBytes
+        fraction = min(1.0, Double(comp) / Double(tot))
         speed = smoothedSpeedBps
         os_unfair_lock_unlock(&lock)
-        onUpdate(fraction, speed)
+
+        onUpdate(fraction, speed, comp, tot)
+    }
+
+    func rollbackFailedAttempt(_ bytes: Int64) {
+        guard bytes > 0 else { return }
+        os_unfair_lock_lock(&lock)
+        completedBytes = max(0, completedBytes - bytes)
+        os_unfair_lock_unlock(&lock)
     }
 
     func recordChunk(_ count: Int64) {
         var shouldEmit = false
         var fraction: Double = 0
         var speed: Double = 0
+        var comp: Int64 = 0
+        var tot: Int64 = 0
 
         os_unfair_lock_lock(&lock)
         completedBytes += count
         windowBytes += count
         let now = CFAbsoluteTimeGetCurrent()
         let elapsed = now - lastReportTime
-        if elapsed >= 0.12 {
+        if elapsed >= 0.10 {
             let instantSpeed = Double(windowBytes) / elapsed
             smoothedSpeedBps = smoothedSpeedBps == 0 ? instantSpeed : (smoothedSpeedBps * 0.35 + instantSpeed * 0.65)
             lastReportTime = now
             windowBytes = 0
-            fraction = min(1.0, Double(completedBytes) / Double(totalExpectedBytes))
+            comp = min(totalExpectedBytes, completedBytes)
+            tot = totalExpectedBytes
+            fraction = min(1.0, Double(comp) / Double(tot))
             speed = smoothedSpeedBps
             shouldEmit = true
         }
         os_unfair_lock_unlock(&lock)
 
         if shouldEmit {
-            onUpdate(fraction, speed)
+            onUpdate(fraction, speed, comp, tot)
         }
     }
 }
@@ -68,8 +85,9 @@ private final class RangeSessionDispatcher: NSObject, URLSessionDataDelegate, @u
     private struct TaskHandler {
         let fd: Int32
         var currentOffset: off_t
+        var bytesWritten: Int64 = 0
         let onBytes: @Sendable (Int64) -> Void
-        let continuation: CheckedContinuation<Void, Error>
+        let continuation: CheckedContinuation<Int64, Error>
         var validStatus: Bool = false
     }
 
@@ -81,7 +99,7 @@ private final class RangeSessionDispatcher: NSObject, URLSessionDataDelegate, @u
         fd: Int32,
         startOffset: off_t,
         onBytes: @escaping @Sendable (Int64) -> Void,
-        continuation: CheckedContinuation<Void, Error>
+        continuation: CheckedContinuation<Int64, Error>
     ) {
         os_unfair_lock_lock(&lock)
         handlers[task.taskIdentifier] = TaskHandler(
@@ -118,13 +136,15 @@ private final class RangeSessionDispatcher: NSObject, URLSessionDataDelegate, @u
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         let id = dataTask.taskIdentifier
+        let count = Int64(data.count)
         os_unfair_lock_lock(&lock)
         guard var handler = handlers[id], handler.validStatus else {
             os_unfair_lock_unlock(&lock)
             return
         }
         let writeOffset = handler.currentOffset
-        handler.currentOffset += off_t(data.count)
+        handler.currentOffset += off_t(count)
+        handler.bytesWritten += count
         handlers[id] = handler
         let fd = handler.fd
         let onBytes = handler.onBytes
@@ -142,7 +162,7 @@ private final class RangeSessionDispatcher: NSObject, URLSessionDataDelegate, @u
             }
         }
 
-        onBytes(Int64(data.count))
+        onBytes(count)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -155,13 +175,18 @@ private final class RangeSessionDispatcher: NSObject, URLSessionDataDelegate, @u
         os_unfair_lock_unlock(&lock)
 
         if let error {
-            handler.continuation.resume(throwing: error)
+            handler.continuation.resume(throwing: SegmentTransferError(underlying: error, bytesWritten: handler.bytesWritten))
         } else if !handler.validStatus {
-            handler.continuation.resume(throwing: URLError(.badServerResponse))
+            handler.continuation.resume(throwing: SegmentTransferError(underlying: URLError(.badServerResponse), bytesWritten: handler.bytesWritten))
         } else {
-            handler.continuation.resume(returning: ())
+            handler.continuation.resume(returning: handler.bytesWritten)
         }
     }
+}
+
+private struct SegmentTransferError: Error {
+    let underlying: Error
+    let bytesWritten: Int64
 }
 
 // MARK: - DownloadManager
@@ -186,7 +211,8 @@ final class DownloadManager: ObservableObject {
         config.urlCache = nil
         config.httpCookieStorage = nil
         config.waitsForConnectivity = false
-        config.timeoutIntervalForRequest = 20
+        config.httpShouldUsePipelining = true
+        config.timeoutIntervalForRequest = 18
         config.timeoutIntervalForResource = 3600
         self.highSpeedSession = URLSession(configuration: config, delegate: disp, delegateQueue: nil)
 
@@ -233,14 +259,15 @@ final class DownloadManager: ObservableObject {
     func pause(_ item: DownloadTaskItem) {
         guard item.status.isRunning || item.status == .queued else { return }
         let progress = item.status.currentProgress
+        let counts = item.status.byteCounts
         item.activeTask?.cancel()
         item.activeTask = nil
-        item.status = .paused(progress: progress)
+        item.status = .paused(progress: progress, completedBytes: counts.completed, totalBytes: counts.total)
     }
 
     func resume(_ item: DownloadTaskItem) {
-        guard case .paused(let progress) = item.status else { return }
-        item.status = .downloading(progress: progress, speedBps: 0)
+        guard case .paused(let progress, let comp, let tot) = item.status else { return }
+        item.status = .downloading(progress: progress, speedBps: 0, completedBytes: comp, totalBytes: tot)
         startTask(item)
     }
 
@@ -328,10 +355,10 @@ final class DownloadManager: ObservableObject {
                 referer: audioStream.customReferer,
                 checkpoints: checkpoints
             )
-            let tracker = TransferProgressTracker(totalExpectedBytes: totalSize) { [weak self] progress, speed in
+            let tracker = TransferProgressTracker(totalExpectedBytes: totalSize) { [weak self] progress, speed, comp, tot in
                 Task { @MainActor in
                     guard !item.status.isPaused else { return }
-                    item.status = .downloading(progress: progress, speedBps: speed)
+                    item.status = .downloading(progress: progress, speedBps: speed, completedBytes: comp, totalBytes: tot)
                     self?.objectWillChange.send()
                 }
             }
@@ -365,10 +392,10 @@ final class DownloadManager: ObservableObject {
                 referer: ref,
                 checkpoints: checkpoints
             )
-            let tracker = TransferProgressTracker(totalExpectedBytes: totalSize) { [weak self] progress, speed in
+            let tracker = TransferProgressTracker(totalExpectedBytes: totalSize) { [weak self] progress, speed, comp, tot in
                 Task { @MainActor in
                     guard !item.status.isPaused else { return }
-                    item.status = .downloading(progress: progress, speedBps: speed)
+                    item.status = .downloading(progress: progress, speedBps: speed, completedBytes: comp, totalBytes: tot)
                     self?.objectWillChange.send()
                 }
             }
@@ -419,10 +446,10 @@ final class DownloadManager: ObservableObject {
             )
             let (videoBytes, audioBytes) = try await (vLength, aLength)
 
-            let tracker = TransferProgressTracker(totalExpectedBytes: videoBytes + audioBytes) { [weak self] progress, speed in
+            let tracker = TransferProgressTracker(totalExpectedBytes: videoBytes + audioBytes) { [weak self] progress, speed, comp, tot in
                 Task { @MainActor in
                     guard !item.status.isPaused else { return }
-                    item.status = .downloading(progress: progress, speedBps: speed)
+                    item.status = .downloading(progress: progress, speedBps: speed, completedBytes: comp, totalBytes: tot)
                     self?.objectWillChange.send()
                 }
             }
@@ -470,10 +497,10 @@ final class DownloadManager: ObservableObject {
                 referer: videoStream.customReferer,
                 checkpoints: checkpoints
             )
-            let tracker = TransferProgressTracker(totalExpectedBytes: videoBytes) { [weak self] progress, speed in
+            let tracker = TransferProgressTracker(totalExpectedBytes: videoBytes) { [weak self] progress, speed, comp, tot in
                 Task { @MainActor in
                     guard !item.status.isPaused else { return }
-                    item.status = .downloading(progress: progress, speedBps: speed)
+                    item.status = .downloading(progress: progress, speedBps: speed, completedBytes: comp, totalBytes: tot)
                     self?.objectWillChange.send()
                 }
             }
@@ -493,7 +520,7 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    // MARK: - CDN Prioritization & Parallel Range Engine
+    // MARK: - CDN Prioritization & Adaptive Parallel Range Engine
 
     private nonisolated func prioritizeCDNs(_ urls: [URL]) -> [URL] {
         urls.sorted { lhs, rhs in
@@ -503,7 +530,7 @@ final class DownloadManager: ObservableObject {
 
     private nonisolated func cdnScore(for url: URL) -> Int {
         let host = (url.host ?? "").lowercased()
-        if host.hasPrefix("upos-") { return 0 }
+        if host.hasPrefix("upos-") || host.contains("googlevideo.com") { return 0 }
         if host.contains("mcdn.bilivideo") || host.contains("szbdyd.com") { return 2 }
         return 1
     }
@@ -570,6 +597,17 @@ final class DownloadManager: ObservableObject {
         throw lastError
     }
 
+    /// Adaptive segment sizing & concurrency based on total stream size
+    private nonisolated func adaptiveSegmentConfig(for totalBytes: Int64) -> (segmentSize: Int64, maxConcurrency: Int) {
+        if totalBytes < 16 * 1024 * 1024 {
+            return (1 * 1024 * 1024, 10)
+        } else if totalBytes < 256 * 1024 * 1024 {
+            return (2 * 1024 * 1024, 12)
+        } else {
+            return (4 * 1024 * 1024, 16)
+        }
+    }
+
     private nonisolated func downloadParallel(
         fileKey: String,
         urls: [URL],
@@ -598,7 +636,7 @@ final class DownloadManager: ObservableObject {
             }
         }
 
-        let segmentSize: Int64 = 2 * 1024 * 1024
+        let (segmentSize, targetConcurrency) = adaptiveSegmentConfig(for: totalBytes)
         var pendingSegments: [(index: Int, start: Int64, end: Int64)] = []
         var alreadyCompletedBytes: Int64 = 0
         var offset: Int64 = 0
@@ -636,7 +674,7 @@ final class DownloadManager: ObservableObject {
             return
         }
 
-        let maxConcurrency = min(10, pendingSegments.count)
+        let maxConcurrency = min(targetConcurrency, pendingSegments.count)
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             var nextIdx = 0
@@ -699,7 +737,7 @@ final class DownloadManager: ObservableObject {
             let url = urls[(preferredIndex + attempt) % count]
 
             do {
-                try await performRangeRequest(
+                _ = try await performRangeRequest(
                     url: url,
                     bvid: bvid,
                     userAgent: userAgent,
@@ -712,6 +750,11 @@ final class DownloadManager: ObservableObject {
                 return
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let segError as SegmentTransferError {
+                if segError.bytesWritten > 0 {
+                    tracker.rollbackFailedAttempt(segError.bytesWritten)
+                }
+                lastError = segError.underlying
             } catch {
                 lastError = error
             }
@@ -727,8 +770,23 @@ final class DownloadManager: ObservableObject {
         fd: Int32,
         range: (start: Int64, end: Int64)?,
         onBytes: @escaping @Sendable (Int64) -> Void
-    ) async throws {
-        var request = URLRequest(url: url)
+    ) async throws -> Int64 {
+        var targetURL = url
+        // Fast-path for YouTube googlevideo.com CDN: append &range=start-end query param to bypass leaky-bucket throttling
+        if let range,
+           let host = url.host?.lowercased(),
+           host.contains("googlevideo.com"),
+           var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            var items = comps.queryItems ?? []
+            items.removeAll { $0.name == "range" }
+            items.append(URLQueryItem(name: "range", value: "\(range.start)-\(range.end)"))
+            comps.queryItems = items
+            if let updated = comps.url {
+                targetURL = updated
+            }
+        }
+
+        var request = URLRequest(url: targetURL)
         let effectiveReferer = referer ?? "https://www.bilibili.com/video/\(bvid)"
         request.setValue(effectiveReferer, forHTTPHeaderField: "Referer")
         if let origin = URL(string: effectiveReferer), let scheme = origin.scheme, let host = origin.host {
@@ -743,8 +801,8 @@ final class DownloadManager: ObservableObject {
         let task = highSpeedSession.dataTask(with: request)
         let taskID = task.taskIdentifier
 
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int64, Error>) in
                 dispatcher.register(
                     task: task,
                     fd: fd,
@@ -760,14 +818,14 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    // MARK: - Native AVFoundation Passthrough Muxer (with optional ffmpeg fallback)
+    // MARK: - Native AVFoundation Passthrough Muxer (with optional non-blocking ffmpeg fallback)
 
     private nonisolated func muxVideoAndAudio(videoURL: URL, audioURL: URL, outputURL: URL) async throws {
         do {
             try await muxWithAVFoundation(videoURL: videoURL, audioURL: audioURL, outputURL: outputURL)
         } catch {
             if let ffmpegPath = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
-                try muxWithFFmpeg(ffmpegPath: ffmpegPath, videoURL: videoURL, audioURL: audioURL, outputURL: outputURL)
+                try await muxWithFFmpeg(ffmpegPath: ffmpegPath, videoURL: videoURL, audioURL: audioURL, outputURL: outputURL)
             } else {
                 throw error
             }
@@ -817,8 +875,6 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    /// Patches `hev1` sample entry fourCC to `hvc1` in the fMP4 header (`moov/trak/mdia/minf/stbl/stsd`)
-    /// so macOS `AVFoundation` natively muxes 8K / 4K / HDR / 1080P60 HEVC streams without re-encoding.
     private nonisolated func patchHEVCTagIfNeeded(at fileURL: URL) {
         let fd = Darwin.open(fileURL.path, O_RDWR)
         guard fd >= 0 else { return }
@@ -842,31 +898,33 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    private nonisolated func muxWithFFmpeg(ffmpegPath: String, videoURL: URL, audioURL: URL, outputURL: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ffmpegPath)
-        process.arguments = [
-            "-y",
-            "-i", videoURL.path,
-            "-i", audioURL.path,
-            "-c", "copy",
-            "-movflags", "+faststart",
-            outputURL.path
-        ]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-        try process.run()
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
-            throw BiliError.streamUnavailable("FFmpeg mux exited with \(process.terminationStatus)")
-        }
+    private nonisolated func muxWithFFmpeg(ffmpegPath: String, videoURL: URL, audioURL: URL, outputURL: URL) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: ffmpegPath)
+            process.arguments = [
+                "-y",
+                "-i", videoURL.path,
+                "-i", audioURL.path,
+                "-c", "copy",
+                "-movflags", "+faststart",
+                outputURL.path
+            ]
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus != 0 {
+                throw BiliError.streamUnavailable("FFmpeg 混流失败 (\(process.terminationStatus))")
+            }
+        }.value
     }
 
     // MARK: - Aggregate Metrics
 
     var totalSpeedBps: Double {
         tasks.reduce(0.0) { acc, item in
-            if case .downloading(_, let speed) = item.status {
+            if case .downloading(_, let speed, _, _) = item.status {
                 return acc + speed
             }
             return acc
@@ -889,7 +947,7 @@ final class DownloadManager: ObservableObject {
             .components(separatedBy: invalid)
             .joined(separator: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "Bssist_Video" : String(cleaned.prefix(120))
+        return cleaned.isEmpty ? "Bssist_视频" : String(cleaned.prefix(120))
     }
 
     private func uniqueOutputURL(directory: URL, baseName: String, ext: String) -> URL {

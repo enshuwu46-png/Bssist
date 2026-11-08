@@ -56,6 +56,14 @@ struct TaskRowView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
             .background(Color.primary.opacity(isHovering ? 0.04 : 0.0))
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                if case .completed(let url) = item.status {
+                    NSWorkspace.shared.open(url)
+                } else if item.status.isRunning || item.status.isPaused {
+                    onTogglePause()
+                }
+            }
         }
         .onHover { hovering in
             isHovering = hovering
@@ -123,21 +131,30 @@ struct TaskRowView: View {
             Text("排队中")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
-        case .downloading(let progress, let speedBps):
-            HStack(spacing: 6) {
+        case .downloading(let progress, let speedBps, let comp, let tot):
+            HStack(spacing: 5) {
+                if tot > 0 {
+                    Text("\(formatBytes(comp))/\(formatBytes(tot))")
+                    Text("·")
+                }
                 Text(formatSpeed(speedBps))
                 Text("·")
                 Text(String(format: "%.0f%%", progress * 100))
             }
-            .font(.system(size: 10.5, design: .monospaced))
+            .font(.system(size: 10, design: .monospaced))
             .foregroundStyle(.secondary)
-        case .paused(let progress):
+        case .paused(let progress, let comp, let tot):
             HStack(spacing: 4) {
                 Text("已暂停")
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 10))
+                if tot > 0 {
+                    Text("·")
+                    Text("\(formatBytes(comp))/\(formatBytes(tot))")
+                        .font(.system(size: 10, design: .monospaced))
+                }
                 Text("·")
                 Text(String(format: "%.0f%%", progress * 100))
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 10, design: .monospaced))
             }
             .foregroundStyle(.secondary)
         case .muxing:
@@ -187,6 +204,18 @@ struct TaskRowView: View {
 
             if case .completed(let url) = item.status {
                 Button {
+                    NSWorkspace.shared.open(url)
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(width: 26, height: 24)
+                        .liquidGlassPill(cornerRadius: 6)
+                }
+                .buttonStyle(.plain)
+                .help("播放文件")
+
+                Button {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
                 } label: {
                     Image(systemName: "folder")
@@ -230,5 +259,15 @@ struct TaskRowView: View {
             return String(format: "%.1f MB/s", mb)
         }
         return String(format: "%.0f KB/s", bps / 1024)
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        let mb = Double(bytes) / (1024 * 1024)
+        if mb >= 1000 {
+            return String(format: "%.2f GB", mb / 1024)
+        } else if mb >= 1.0 {
+            return String(format: "%.1f MB", mb)
+        }
+        return String(format: "%.0f KB", Double(bytes) / 1024)
     }
 }

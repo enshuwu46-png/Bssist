@@ -64,12 +64,36 @@ struct BiliQualityOption: Identifiable, Equatable, Hashable {
         hasher.combine(id)
         hasher.combine(requiresAuth)
     }
+
+    var detailTooltip: String {
+        if requiresAuth {
+            return "\(label) · 点击扫码登录解锁"
+        }
+        if isAudioOnly, let audio = audioStream {
+            let kbps = max(64, audio.bandwidth / 1000)
+            return "\(label) · 约 \(kbps) kbps"
+        }
+        if let video = videoStream {
+            let codecName: String
+            switch video.codecid {
+            case 7: codecName = "H.264 / AVC"
+            case 12: codecName = "H.265 / HEVC"
+            default: codecName = "AV1 / VP9"
+            }
+            let mbps = Double(video.bandwidth) / 1_000_000.0
+            if mbps >= 0.1 {
+                return String(format: "%@ · %@ · %.1f Mbps", label, codecName, mbps)
+            }
+            return "\(label) · \(codecName)"
+        }
+        return label
+    }
 }
 
 enum TaskStatus: Equatable {
     case queued
-    case downloading(progress: Double, speedBps: Double)
-    case paused(progress: Double)
+    case downloading(progress: Double, speedBps: Double, completedBytes: Int64 = 0, totalBytes: Int64 = 0)
+    case paused(progress: Double, completedBytes: Int64 = 0, totalBytes: Int64 = 0)
     case muxing
     case completed(URL)
     case failed(String)
@@ -87,10 +111,18 @@ enum TaskStatus: Equatable {
 
     var currentProgress: Double {
         switch self {
-        case .downloading(let p, _): return p
-        case .paused(let p): return p
+        case .downloading(let p, _, _, _): return p
+        case .paused(let p, _, _): return p
         case .muxing, .completed: return 1.0
         default: return 0.0
+        }
+    }
+
+    var byteCounts: (completed: Int64, total: Int64) {
+        switch self {
+        case .downloading(_, _, let c, let t): return (c, t)
+        case .paused(_, let c, let t): return (c, t)
+        default: return (0, 0)
         }
     }
 }

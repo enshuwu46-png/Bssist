@@ -415,7 +415,7 @@ struct ContentView: View {
                                     .liquidGlassPill(cornerRadius: 6, isSelected: isSelected)
                                 }
                                 .buttonStyle(.plain)
-                                .help(option.requiresAuth ? "点击扫码登录解锁该画质" : option.label)
+                                .help(option.detailTooltip)
                             }
                         }
                     }
