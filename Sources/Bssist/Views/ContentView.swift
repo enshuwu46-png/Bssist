@@ -209,7 +209,7 @@ struct ContentView: View {
                     .foregroundStyle(.tertiary)
                     .frame(width: 16)
 
-                TextField("输入或粘贴视频链接 / BV号", text: $urlInput)
+                TextField("输入或粘贴哔哩哔哩 / YouTube 视频链接", text: $urlInput)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .onSubmit {
@@ -329,6 +329,12 @@ struct ContentView: View {
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
+                        Text(video.platform.badgeText)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .liquidGlassPill(cornerRadius: 4)
+
                         if !video.ownerName.isEmpty {
                             Text(video.ownerName).lineLimit(1)
                             Text("·")
@@ -627,6 +633,22 @@ struct ContentView: View {
 
         Task {
             do {
+                if YouTubeAPIService.shared.isYouTubeInput(query) {
+                    let (info, options) = try await YouTubeAPIService.shared.resolveVideoAndQualities(from: query)
+                    let defaultPage = info.pages[info.defaultPageIndex]
+                    await MainActor.run {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            self.currentVideo = info
+                            self.selectedPageIDs = [defaultPage.cid]
+                            self.qualityOptions = options
+                            self.selectedQuality = options.first(where: { !$0.isAudioOnly }) ?? options.first
+                            self.isResolving = false
+                            self.isLoadingQualities = false
+                        }
+                    }
+                    return
+                }
+
                 let info = try await BiliAPIService.shared.resolveVideoInfo(from: query, sessdata: sessdata)
                 let defaultPage = info.pages[info.defaultPageIndex]
                 await MainActor.run {
@@ -661,7 +683,7 @@ struct ContentView: View {
     }
 
     private func refreshCurrentVideoQualities() {
-        guard let info = currentVideo else { return }
+        guard let info = currentVideo, info.platform == .bilibili else { return }
         let defaultPage = info.pages[info.defaultPageIndex]
         isLoadingQualities = true
         Task {

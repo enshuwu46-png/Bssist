@@ -27,6 +27,15 @@ struct TaskRowView: View {
 
                         telemetryLabel
 
+                        if item.platform == .youtube {
+                            Text("YT")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .liquidGlassPill(cornerRadius: 4)
+                        }
+
                         Text(item.quality.label)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundStyle(.secondary)

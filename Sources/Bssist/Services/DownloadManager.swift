@@ -223,7 +223,8 @@ final class DownloadManager: ObservableObject {
             pageTitle: pageTitle,
             coverURL: info.coverURL,
             quality: quality,
-            destinationDirectory: downloadDirectory
+            destinationDirectory: downloadDirectory,
+            platform: info.platform
         )
         tasks.insert(item, at: 0)
         startTask(item)
@@ -318,7 +319,15 @@ final class DownloadManager: ObservableObject {
         if item.quality.isAudioOnly, let audioStream = item.quality.audioStream {
             let tempAudio = tempDir.appendingPathComponent("audio.m4a")
             let urls = prioritizeCDNs([audioStream.baseURL] + audioStream.backupURLs)
-            let totalSize = try await resolveStreamLength(key: "audio", urls: urls, bvid: bvid, checkpoints: checkpoints)
+            let totalSize = try await resolveStreamLength(
+                key: "audio",
+                preknownLength: audioStream.contentLength,
+                urls: urls,
+                bvid: bvid,
+                userAgent: audioStream.customUserAgent,
+                referer: audioStream.customReferer,
+                checkpoints: checkpoints
+            )
             let tracker = TransferProgressTracker(totalExpectedBytes: totalSize) { [weak self] progress, speed in
                 Task { @MainActor in
                     guard !item.status.isPaused else { return }
@@ -330,6 +339,8 @@ final class DownloadManager: ObservableObject {
                 fileKey: "audio",
                 urls: urls,
                 bvid: bvid,
+                userAgent: audioStream.customUserAgent,
+                referer: audioStream.customReferer,
                 totalBytes: totalSize,
                 to: tempAudio,
                 checkpoints: checkpoints,
@@ -343,7 +354,17 @@ final class DownloadManager: ObservableObject {
         if let directURL = item.quality.directMP4URL {
             let tempVideo = tempDir.appendingPathComponent("direct.mp4")
             let urls = [directURL]
-            let totalSize = try await resolveStreamLength(key: "direct", urls: urls, bvid: bvid, checkpoints: checkpoints)
+            let isYT = item.platform == .youtube
+            let ref = isYT ? "https://www.youtube.com/" : nil
+            let totalSize = try await resolveStreamLength(
+                key: "direct",
+                preknownLength: nil,
+                urls: urls,
+                bvid: bvid,
+                userAgent: nil,
+                referer: ref,
+                checkpoints: checkpoints
+            )
             let tracker = TransferProgressTracker(totalExpectedBytes: totalSize) { [weak self] progress, speed in
                 Task { @MainActor in
                     guard !item.status.isPaused else { return }
@@ -355,6 +376,8 @@ final class DownloadManager: ObservableObject {
                 fileKey: "direct",
                 urls: urls,
                 bvid: bvid,
+                userAgent: nil,
+                referer: ref,
                 totalBytes: totalSize,
                 to: tempVideo,
                 checkpoints: checkpoints,
@@ -366,7 +389,7 @@ final class DownloadManager: ObservableObject {
 
         // Case 3: DASH Video + Audio downloaded SIMULTANEOUSLY via multi-connection Range striping
         guard let videoStream = item.quality.videoStream else {
-            throw BiliError.streamUnavailable("Missing video stream")
+            throw BiliError.streamUnavailable("缺少视频流")
         }
 
         let tempVideo = tempDir.appendingPathComponent("video.mp4")
@@ -376,8 +399,24 @@ final class DownloadManager: ObservableObject {
             let tempAudio = tempDir.appendingPathComponent("audio.m4a")
             let audioURLs = prioritizeCDNs([audioStream.baseURL] + audioStream.backupURLs)
 
-            async let vLength = resolveStreamLength(key: "video", urls: videoURLs, bvid: bvid, checkpoints: checkpoints)
-            async let aLength = resolveStreamLength(key: "audio", urls: audioURLs, bvid: bvid, checkpoints: checkpoints)
+            async let vLength = resolveStreamLength(
+                key: "video",
+                preknownLength: videoStream.contentLength,
+                urls: videoURLs,
+                bvid: bvid,
+                userAgent: videoStream.customUserAgent,
+                referer: videoStream.customReferer,
+                checkpoints: checkpoints
+            )
+            async let aLength = resolveStreamLength(
+                key: "audio",
+                preknownLength: audioStream.contentLength,
+                urls: audioURLs,
+                bvid: bvid,
+                userAgent: audioStream.customUserAgent,
+                referer: audioStream.customReferer,
+                checkpoints: checkpoints
+            )
             let (videoBytes, audioBytes) = try await (vLength, aLength)
 
             let tracker = TransferProgressTracker(totalExpectedBytes: videoBytes + audioBytes) { [weak self] progress, speed in
@@ -394,6 +433,8 @@ final class DownloadManager: ObservableObject {
                         fileKey: "video",
                         urls: videoURLs,
                         bvid: bvid,
+                        userAgent: videoStream.customUserAgent,
+                        referer: videoStream.customReferer,
                         totalBytes: videoBytes,
                         to: tempVideo,
                         checkpoints: checkpoints,
@@ -405,6 +446,8 @@ final class DownloadManager: ObservableObject {
                         fileKey: "audio",
                         urls: audioURLs,
                         bvid: bvid,
+                        userAgent: audioStream.customUserAgent,
+                        referer: audioStream.customReferer,
                         totalBytes: audioBytes,
                         to: tempAudio,
                         checkpoints: checkpoints,
@@ -418,7 +461,15 @@ final class DownloadManager: ObservableObject {
             try await muxVideoAndAudio(videoURL: tempVideo, audioURL: tempAudio, outputURL: finalURL)
             return finalURL
         } else {
-            let videoBytes = try await resolveStreamLength(key: "video", urls: videoURLs, bvid: bvid, checkpoints: checkpoints)
+            let videoBytes = try await resolveStreamLength(
+                key: "video",
+                preknownLength: videoStream.contentLength,
+                urls: videoURLs,
+                bvid: bvid,
+                userAgent: videoStream.customUserAgent,
+                referer: videoStream.customReferer,
+                checkpoints: checkpoints
+            )
             let tracker = TransferProgressTracker(totalExpectedBytes: videoBytes) { [weak self] progress, speed in
                 Task { @MainActor in
                     guard !item.status.isPaused else { return }
@@ -430,6 +481,8 @@ final class DownloadManager: ObservableObject {
                 fileKey: "video",
                 urls: videoURLs,
                 bvid: bvid,
+                userAgent: videoStream.customUserAgent,
+                referer: videoStream.customReferer,
                 totalBytes: videoBytes,
                 to: tempVideo,
                 checkpoints: checkpoints,
@@ -457,27 +510,42 @@ final class DownloadManager: ObservableObject {
 
     private nonisolated func resolveStreamLength(
         key: String,
+        preknownLength: Int64?,
         urls: [URL],
         bvid: String,
+        userAgent: String?,
+        referer: String?,
         checkpoints: SegmentCheckpointStore
     ) async throws -> Int64 {
         if let cached = checkpoints.knownTotalBytes(for: key), cached > 0 {
             return cached
         }
-        let probed = try await probeStreamLength(urls: urls, bvid: bvid)
+        if let preknownLength, preknownLength > 0 {
+            checkpoints.setKnownTotalBytes(preknownLength, for: key)
+            return preknownLength
+        }
+        let probed = try await probeStreamLength(urls: urls, bvid: bvid, userAgent: userAgent, referer: referer)
         checkpoints.setKnownTotalBytes(probed, for: key)
         return probed
     }
 
-    private nonisolated func probeStreamLength(urls: [URL], bvid: String) async throws -> Int64 {
+    private nonisolated func probeStreamLength(
+        urls: [URL],
+        bvid: String,
+        userAgent: String?,
+        referer: String?
+    ) async throws -> Int64 {
         var lastError: Error = URLError(.badServerResponse)
         for url in urls {
             do {
                 var request = URLRequest(url: url)
                 request.httpMethod = "GET"
-                request.setValue("https://www.bilibili.com/video/\(bvid)", forHTTPHeaderField: "Referer")
-                request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
-                request.setValue(BiliAPIService.userAgent, forHTTPHeaderField: "User-Agent")
+                let effectiveReferer = referer ?? "https://www.bilibili.com/video/\(bvid)"
+                request.setValue(effectiveReferer, forHTTPHeaderField: "Referer")
+                if let origin = URL(string: effectiveReferer), let scheme = origin.scheme, let host = origin.host {
+                    request.setValue("\(scheme)://\(host)", forHTTPHeaderField: "Origin")
+                }
+                request.setValue(userAgent ?? BiliAPIService.userAgent, forHTTPHeaderField: "User-Agent")
                 request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
 
                 let (_, response) = try await highSpeedSession.data(for: request)
@@ -506,6 +574,8 @@ final class DownloadManager: ObservableObject {
         fileKey: String,
         urls: [URL],
         bvid: String,
+        userAgent: String?,
+        referer: String?,
         totalBytes: Int64,
         to destination: URL,
         checkpoints: SegmentCheckpointStore,
@@ -515,7 +585,6 @@ final class DownloadManager: ObservableObject {
         if !fm.fileExists(atPath: destination.path) {
             fm.createFile(atPath: destination.path, contents: nil)
         }
-        // Open without O_TRUNC so paused files retain already-written segments
         let fd = Darwin.open(destination.path, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
         guard fd >= 0 else {
             throw CocoaError(.fileWriteUnknown)
@@ -557,6 +626,8 @@ final class DownloadManager: ObservableObject {
                     urls: urls,
                     preferredIndex: 0,
                     bvid: bvid,
+                    userAgent: userAgent,
+                    referer: referer,
                     fd: fd,
                     range: nil,
                     tracker: tracker
@@ -578,6 +649,8 @@ final class DownloadManager: ObservableObject {
                         urls: urls,
                         preferredIndex: seg.index,
                         bvid: bvid,
+                        userAgent: userAgent,
+                        referer: referer,
                         fd: fd,
                         range: (seg.start, seg.end),
                         tracker: tracker
@@ -595,6 +668,8 @@ final class DownloadManager: ObservableObject {
                             urls: urls,
                             preferredIndex: seg.index,
                             bvid: bvid,
+                            userAgent: userAgent,
+                            referer: referer,
                             fd: fd,
                             range: (seg.start, seg.end),
                             tracker: tracker
@@ -610,6 +685,8 @@ final class DownloadManager: ObservableObject {
         urls: [URL],
         preferredIndex: Int,
         bvid: String,
+        userAgent: String?,
+        referer: String?,
         fd: Int32,
         range: (start: Int64, end: Int64)?,
         tracker: TransferProgressTracker
@@ -625,6 +702,8 @@ final class DownloadManager: ObservableObject {
                 try await performRangeRequest(
                     url: url,
                     bvid: bvid,
+                    userAgent: userAgent,
+                    referer: referer,
                     fd: fd,
                     range: range
                 ) { chunkBytes in
@@ -643,14 +722,19 @@ final class DownloadManager: ObservableObject {
     private nonisolated func performRangeRequest(
         url: URL,
         bvid: String,
+        userAgent: String?,
+        referer: String?,
         fd: Int32,
         range: (start: Int64, end: Int64)?,
         onBytes: @escaping @Sendable (Int64) -> Void
     ) async throws {
         var request = URLRequest(url: url)
-        request.setValue("https://www.bilibili.com/video/\(bvid)", forHTTPHeaderField: "Referer")
-        request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
-        request.setValue(BiliAPIService.userAgent, forHTTPHeaderField: "User-Agent")
+        let effectiveReferer = referer ?? "https://www.bilibili.com/video/\(bvid)"
+        request.setValue(effectiveReferer, forHTTPHeaderField: "Referer")
+        if let origin = URL(string: effectiveReferer), let scheme = origin.scheme, let host = origin.host {
+            request.setValue("\(scheme)://\(host)", forHTTPHeaderField: "Origin")
+        }
+        request.setValue(userAgent ?? BiliAPIService.userAgent, forHTTPHeaderField: "User-Agent")
         if let range {
             request.setValue("bytes=\(range.start)-\(range.end)", forHTTPHeaderField: "Range")
         }

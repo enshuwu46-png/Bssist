@@ -1,6 +1,18 @@
 import Foundation
 import Darwin
 
+enum VideoPlatform: String, Codable, Equatable {
+    case bilibili
+    case youtube
+
+    var badgeText: String {
+        switch self {
+        case .bilibili: return "哔哩哔哩"
+        case .youtube: return "YouTube"
+        }
+    }
+}
+
 struct BiliPage: Identifiable, Hashable, Codable {
     var id: Int { cid }
     let cid: Int
@@ -19,6 +31,7 @@ struct BiliVideoInfo: Identifiable, Equatable {
     let duration: Int
     let pages: [BiliPage]
     var defaultPageIndex: Int = 0
+    var platform: VideoPlatform = .bilibili
 }
 
 struct BiliDashStream: Equatable {
@@ -28,6 +41,9 @@ struct BiliDashStream: Equatable {
     let codecs: String
     let bandwidth: Int
     let codecid: Int
+    var contentLength: Int64? = nil
+    var customUserAgent: String? = nil
+    var customReferer: String? = nil
 }
 
 struct BiliQualityOption: Identifiable, Equatable, Hashable {
@@ -126,6 +142,7 @@ final class DownloadTaskItem: Identifiable, ObservableObject {
     let coverURL: URL?
     let quality: BiliQualityOption
     let destinationDirectory: URL
+    let platform: VideoPlatform
     let checkpointStore = SegmentCheckpointStore()
 
     @Published var status: TaskStatus = .queued
@@ -142,7 +159,8 @@ final class DownloadTaskItem: Identifiable, ObservableObject {
         pageTitle: String?,
         coverURL: URL?,
         quality: BiliQualityOption,
-        destinationDirectory: URL
+        destinationDirectory: URL,
+        platform: VideoPlatform = .bilibili
     ) {
         self.bvid = bvid
         self.cid = cid
@@ -151,6 +169,7 @@ final class DownloadTaskItem: Identifiable, ObservableObject {
         self.coverURL = coverURL
         self.quality = quality
         self.destinationDirectory = destinationDirectory
+        self.platform = platform
     }
 
     var displayTitle: String {
