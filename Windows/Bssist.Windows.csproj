@@ -11,6 +11,8 @@
     <RootNamespace>Bssist</RootNamespace>
     <ApplicationIcon>AppIcon.ico</ApplicationIcon>
     <Version>1.2.0</Version>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
   </PropertyGroup>
 
   <ItemGroup>

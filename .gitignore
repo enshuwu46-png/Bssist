@@ -12,4 +12,8 @@ dmg_staging/
 Windows/bin/
 Windows/obj/
 Windows/publish/
+Windows/Installer/bin/
+Windows/Installer/obj/
+Windows/Installer/Payload/
 Bssist-Windows-x64.zip
+Bssist-Setup.exe
