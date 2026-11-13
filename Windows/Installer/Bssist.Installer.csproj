@@ -11,13 +11,16 @@
     <RootNamespace>Bssist.Installer</RootNamespace>
     <ApplicationIcon>AppIcon.ico</ApplicationIcon>
     <Version>1.2.0</Version>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>none</DebugType>
   </PropertyGroup>
 
   <ItemGroup>
     <Resource Include="AppIcon.ico" />
-    <EmbeddedResource Include="Payload\Bssist.exe.gz" LogicalName="Bssist.exe.gz" />
+    <EmbeddedResource Include="Payload\Bssist-win-x64.zip" LogicalName="Bssist-win-x64.zip" />
   </ItemGroup>
 
 </Project>

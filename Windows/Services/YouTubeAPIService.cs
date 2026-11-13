@@ -19,13 +19,7 @@ public sealed class YouTubeAPIService
     private const string IosUserAgent = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)";
     private const string VrUserAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
-    private readonly HttpClient _http = new(new SocketsHttpHandler
-    {
-        AutomaticDecompression = System.Net.DecompressionMethods.All
-    })
-    {
-        Timeout = TimeSpan.FromSeconds(14)
-    };
+    private readonly HttpClient _http = WineCompat.CreateHttpClient(TimeSpan.FromSeconds(14), maxConnections: 16, allowRedirect: true, autoDecompress: true);
 
     public bool IsYouTubeInput(string rawInput)
     {

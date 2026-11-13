@@ -7,9 +7,9 @@
         MinWidth="520"
         MinHeight="500"
         WindowStartupLocation="CenterScreen"
-        Background="#F2121214"
+        Background="#FF121214"
         Foreground="#F5F5F7"
-        FontFamily="Microsoft YaHei UI, Segoe UI"
+        FontFamily="PingFang SC, Heiti SC, STHeiti, Microsoft YaHei UI, SimHei, Segoe UI"
         WindowStyle="SingleBorderWindow">
 
     <Window.Resources>
@@ -571,7 +571,7 @@
                 <Popup x:Name="EasterEggPopup"
                        PlacementTarget="{Binding ElementName=EasterEggDotBtn}"
                        Placement="Top"
-                       AllowsTransparency="True"
+                       AllowsTransparency="False"
                        StaysOpen="False">
                     <Border Background="#F21C1C1F"
                             BorderBrush="{StaticResource GlassRimBrush}"

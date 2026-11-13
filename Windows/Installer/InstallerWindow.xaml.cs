@@ -47,8 +47,28 @@ public partial class InstallerWindow : Window
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern IntPtr GetModuleHandleA(string lpModuleName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
+
+    private static bool IsRunningUnderWine()
+    {
+        try
+        {
+            IntPtr ntdll = GetModuleHandleA("ntdll.dll");
+            if (ntdll != IntPtr.Zero && GetProcAddress(ntdll, "wine_get_version") != IntPtr.Zero)
+                return true;
+        }
+        catch { }
+        return !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WINEPREFIX")) ||
+               !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CX_BOTTLE"));
+    }
+
     private void OnWindowSourceInitialized(object? sender, EventArgs e)
     {
+        if (IsRunningUnderWine()) return;
         try
         {
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
@@ -63,18 +83,25 @@ public partial class InstallerWindow : Window
 
     private void BrowseBtn_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFolderDialog
+        try
         {
-            Title = "选择 Bssist 安装目录"
-        };
-        if (dlg.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
-        {
-            string selected = dlg.FolderName.Trim();
-            if (!selected.EndsWith(AppName, StringComparison.OrdinalIgnoreCase))
+            var dlg = new OpenFolderDialog
             {
-                selected = Path.Combine(selected, AppName);
+                Title = "选择 Bssist 安装目录"
+            };
+            if (dlg.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+            {
+                string selected = dlg.FolderName.Trim();
+                if (!selected.EndsWith(AppName, StringComparison.OrdinalIgnoreCase))
+                {
+                    selected = Path.Combine(selected, AppName);
+                }
+                InstallPathBox.Text = selected;
             }
-            InstallPathBox.Text = selected;
+        }
+        catch (Exception ex)
+        {
+            ConfigErrorText.Text = $"打开文件夹选择器失败，可直接手动输入路径（{ex.Message}）";
         }
     }
 
@@ -104,7 +131,7 @@ public partial class InstallerWindow : Window
                 string targetExe = Path.Combine(targetDir, "Bssist.exe");
                 _installedExePath = targetExe;
 
-                await ExtractPayloadAsync(targetExe, pct =>
+                await ExtractZipPayloadAsync(targetDir, pct =>
                 {
                     Dispatcher.InvokeAsync(() =>
                     {
@@ -164,22 +191,36 @@ public partial class InstallerWindow : Window
         }
     }
 
-    private static async Task ExtractPayloadAsync(string destinationExePath, Action<double> onProgress)
+    private static async Task ExtractZipPayloadAsync(string destinationDir, Action<double> onProgress)
     {
         var asm = Assembly.GetExecutingAssembly();
-        using Stream? resStream = asm.GetManifestResourceStream("Bssist.exe.gz")
-            ?? throw new InvalidOperationException("未找到内置安装包资源 Bssist.exe.gz");
+        using Stream? resStream = asm.GetManifestResourceStream("Bssist-win-x64.zip")
+            ?? throw new InvalidOperationException("未找到内置安装包资源 Bssist-win-x64.zip");
 
-        long totalCompressed = Math.Max(1, resStream.Length);
-        using var gz = new GZipStream(resStream, CompressionMode.Decompress);
-        using var outFile = new FileStream(destinationExePath, FileMode.Create, FileAccess.Write, FileShare.None, 131072, useAsync: true);
-
+        using var archive = new ZipArchive(resStream, ZipArchiveMode.Read);
+        int totalEntries = Math.Max(1, archive.Entries.Count);
+        int processed = 0;
         byte[] buffer = new byte[131072];
-        int n;
-        while ((n = await gz.ReadAsync(buffer)) > 0)
+
+        foreach (var entry in archive.Entries)
         {
-            await outFile.WriteAsync(buffer.AsMemory(0, n));
-            double pct = Math.Clamp((double)resStream.Position / totalCompressed * 92.0, 1.0, 92.0);
+            processed++;
+            if (string.IsNullOrEmpty(entry.Name)) continue;
+
+            string destPath = Path.Combine(destinationDir, entry.FullName);
+            string? parentDir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(parentDir))
+                Directory.CreateDirectory(parentDir);
+
+            using var entryStream = entry.Open();
+            using var outFile = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 131072, useAsync: true);
+            int n;
+            while ((n = await entryStream.ReadAsync(buffer)) > 0)
+            {
+                await outFile.WriteAsync(buffer.AsMemory(0, n));
+            }
+
+            double pct = Math.Clamp((double)processed / totalEntries * 92.0, 1.0, 92.0);
             onProgress(pct);
         }
     }
@@ -285,8 +326,13 @@ public partial class InstallerWindow : Window
 
                 if (!string.IsNullOrEmpty(installDir) && Directory.Exists(installDir))
                 {
-                    string targetExe = Path.Combine(installDir, "Bssist.exe");
-                    if (File.Exists(targetExe)) File.Delete(targetExe);
+                    foreach (string file in Directory.GetFiles(installDir))
+                    {
+                        if (!file.EndsWith("Uninstall.exe", StringComparison.OrdinalIgnoreCase))
+                        {
+                            try { File.Delete(file); } catch { }
+                        }
+                    }
                 }
             }
             catch { }

@@ -63,6 +63,7 @@ public partial class MainWindow : Window
 
     private void OnWindowSourceInitialized(object? sender, EventArgs e)
     {
+        if (WineCompat.IsRunningUnderWine) return;
         try
         {
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
@@ -78,7 +79,7 @@ public partial class MainWindow : Window
         }
         catch
         {
-            // Fallback gracefully on Windows 10
+            // Fallback gracefully on Windows 10 / Wine
         }
     }
 
@@ -151,15 +152,22 @@ public partial class MainWindow : Window
 
     private void FolderBtn_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new OpenFolderDialog
+        try
         {
-            Title = "选择下载保存目录",
-            InitialDirectory = DownloadManager.Shared.DownloadDirectory
-        };
-        if (dlg.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+            var dlg = new OpenFolderDialog
+            {
+                Title = "选择下载保存目录",
+                InitialDirectory = DownloadManager.Shared.DownloadDirectory
+            };
+            if (dlg.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dlg.FolderName))
+            {
+                DownloadManager.Shared.DownloadDirectory = dlg.FolderName;
+                UpdateFolderSummary();
+            }
+        }
+        catch (Exception ex)
         {
-            DownloadManager.Shared.DownloadDirectory = dlg.FolderName;
-            UpdateFolderSummary();
+            ShowError($"打开目录选择器失败：{ex.Message}");
         }
     }
 

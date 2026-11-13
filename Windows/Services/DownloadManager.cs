@@ -113,17 +113,7 @@ public sealed class DownloadManager : INotifyPropertyChanged
 
     public string DownloadDirectoryName => Path.GetFileName(DownloadDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
 
-    private readonly HttpClient _highSpeedHttp = new(new SocketsHttpHandler
-    {
-        MaxConnectionsPerServer = 32,
-        EnableMultipleHttp2Connections = true,
-        UseCookies = false,
-        AutomaticDecompression = System.Net.DecompressionMethods.None,
-        ConnectTimeout = TimeSpan.FromSeconds(12)
-    })
-    {
-        Timeout = TimeSpan.FromMinutes(30)
-    };
+    private readonly HttpClient _highSpeedHttp = WineCompat.CreateHttpClient(TimeSpan.FromMinutes(30), maxConnections: 32, allowRedirect: true, autoDecompress: false);
 
     private DownloadManager()
     {
@@ -471,7 +461,7 @@ public sealed class DownloadManager : INotifyPropertyChanged
             FileMode.OpenOrCreate,
             FileAccess.ReadWrite,
             FileShare.ReadWrite,
-            FileOptions.Asynchronous);
+            FileOptions.RandomAccess);
 
         if (totalBytes > 0 && RandomAccess.GetLength(handle) != totalBytes)
         {
@@ -585,7 +575,7 @@ public sealed class DownloadManager : INotifyPropertyChanged
                 {
                     int n = await netStream.ReadAsync(buffer.AsMemory(), ct);
                     if (n <= 0) break;
-                    await RandomAccess.WriteAsync(handle, buffer.AsMemory(0, n), writeOffset, ct);
+                    RandomAccess.Write(handle, buffer.AsSpan(0, n), writeOffset);
                     writeOffset += n;
                     bytesWrittenInAttempt += n;
                     tracker.RecordChunk(n);

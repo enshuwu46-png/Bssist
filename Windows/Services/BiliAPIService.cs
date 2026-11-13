@@ -27,15 +27,7 @@ public sealed class BiliAPIService
     public static BiliAPIService Shared { get; } = new();
     public const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-    private readonly HttpClient _http = new(new SocketsHttpHandler
-    {
-        AllowAutoRedirect = true,
-        UseCookies = false,
-        AutomaticDecompression = System.Net.DecompressionMethods.All
-    })
-    {
-        Timeout = TimeSpan.FromSeconds(18)
-    };
+    private readonly HttpClient _http = WineCompat.CreateHttpClient(TimeSpan.FromSeconds(18), maxConnections: 16, allowRedirect: true, autoDecompress: true);
 
     private static readonly Dictionary<int, string> QualityLabels = new()
     {

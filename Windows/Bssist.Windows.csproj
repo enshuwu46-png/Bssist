@@ -11,8 +11,12 @@
     <RootNamespace>Bssist</RootNamespace>
     <ApplicationIcon>AppIcon.ico</ApplicationIcon>
     <Version>1.2.0</Version>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>none</DebugType>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Installer/**;publish/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
