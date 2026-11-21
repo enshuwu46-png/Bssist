@@ -8,11 +8,13 @@ using System.Windows.Media.Imaging;
 namespace Bssist.Services;
 
 /// <summary>
-/// Self-contained ISO/IEC 18004 QR Code generator (ECC Level L, Versions 1..10) producing a crisp WPF WriteableBitmap.
+/// Self-contained ISO/IEC 18004 QR Code generator (ECC Level L, Versions 1..15, optimal 8-mask selection)
+/// producing a crisp WPF WriteableBitmap.
 /// </summary>
 public static class QrCodeGenerator
 {
-    // Total data codewords and ECC codewords per block for ECC Level L (Versions 1..10, 1 or 2 blocks)
+    // ISO/IEC 18004 Table 9 for ECC Level L (Versions 1..15)
+    // (TotalDataBytes, EccPerBlock, NumBlocks, AlignmentPatternCenters)
     private static readonly (int TotalDataBytes, int EccPerBlock, int NumBlocks, int[] AlignCenters)[] VersionTable =
     [
         (0, 0, 0, []), // dummy 0
@@ -25,24 +27,19 @@ public static class QrCodeGenerator
         (156, 20, 2, [6, 22, 38]),
         (194, 24, 2, [6, 24, 42]),
         (232, 30, 2, [6, 26, 46]),
-        (274, 18, 4, [6, 28, 50])
+        (274, 18, 4, [6, 28, 50]),
+        (324, 20, 4, [6, 30, 54]),
+        (370, 24, 4, [6, 32, 58]),
+        (428, 26, 4, [6, 34, 62]),
+        (461, 30, 4, [6, 26, 46, 66]),
+        (523, 22, 6, [6, 26, 48, 70])
     ];
 
-    public static BitmapSource CreateQrBitmap(string text, int pixelSize = 200)
+    public static BitmapSource CreateQrBitmap(string text, int pixelSize = 240)
     {
-        byte[] payload = Encoding.UTF8.GetBytes(text);
-        int version = 1;
-        while (version <= 10)
-        {
-            int cap = VersionTable[version].TotalDataBytes - (version <= 9 ? 2 : 3);
-            if (payload.Length <= cap) break;
-            version++;
-        }
-        if (version > 10) version = 10;
-
-        bool[,] modules = EncodeMatrix(payload, version);
+        bool[,] modules = EncodeMatrix(text);
         int n = modules.GetLength(0);
-        int quiet = 2;
+        int quiet = 4; // ISO/IEC 18004 mandatory 4-module quiet zone
         int totalModules = n + quiet * 2;
         int scale = Math.Max(4, pixelSize / totalModules);
         int imgSize = totalModules * scale;
@@ -51,19 +48,19 @@ public static class QrCodeGenerator
         int[] pixels = new int[imgSize * imgSize];
         Array.Fill(pixels, unchecked((int)0xFFFFFFFF));
 
-        for (int y = 0; y < n; y++)
+        for (int row = 0; row < n; row++)
         {
-            for (int x = 0; x < n; x++)
+            for (int col = 0; col < n; col++)
             {
-                if (!modules[y, x]) continue;
-                int startY = (y + quiet) * scale;
-                int startX = (x + quiet) * scale;
+                if (!modules[row, col]) continue;
+                int startY = (row + quiet) * scale;
+                int startX = (col + quiet) * scale;
                 for (int dy = 0; dy < scale; dy++)
                 {
                     int rowOffset = (startY + dy) * imgSize + startX;
                     for (int dx = 0; dx < scale; dx++)
                     {
-                        pixels[rowOffset + dx] = unchecked((int)0xFF111113);
+                        pixels[rowOffset + dx] = unchecked((int)0xFF000000);
                     }
                 }
             }
@@ -72,6 +69,23 @@ public static class QrCodeGenerator
         bmp.WritePixels(new Int32Rect(0, 0, imgSize, imgSize), pixels, imgSize * 4, 0);
         bmp.Freeze();
         return bmp;
+    }
+
+    public static bool[,] EncodeMatrix(string text)
+    {
+        byte[] payload = Encoding.UTF8.GetBytes(text);
+        int version = 1;
+        while (version < VersionTable.Length)
+        {
+            int overheadBytes = version <= 9 ? 2 : 3; // 4-bit mode + 8/16-bit length + 4-bit terminator
+            int cap = VersionTable[version].TotalDataBytes - overheadBytes;
+            if (payload.Length <= cap) break;
+            version++;
+        }
+        if (version >= VersionTable.Length)
+            throw new InvalidOperationException("二维码内容超出最大编码长度");
+
+        return EncodeMatrix(payload, version);
     }
 
     private static bool[,] EncodeMatrix(byte[] data, int version)
@@ -91,19 +105,20 @@ public static class QrCodeGenerator
         while (bits.Count % 8 != 0) bits.Add(false);
 
         byte[] dataBytes = new byte[spec.TotalDataBytes];
-        for (int i = 0; i < bits.Count / 8; i++)
+        int filledBytes = bits.Count / 8;
+        for (int i = 0; i < filledBytes; i++)
         {
             int val = 0;
             for (int j = 0; j < 8; j++) val = (val << 1) | (bits[i * 8 + j] ? 1 : 0);
             dataBytes[i] = (byte)val;
         }
         byte[] padBytes = [0xEC, 0x11];
-        for (int i = bits.Count / 8, p = 0; i < spec.TotalDataBytes; i++, p ^= 1)
+        for (int i = filledBytes, p = 0; i < spec.TotalDataBytes; i++, p ^= 1)
         {
             dataBytes[i] = padBytes[p];
         }
 
-        // Split into blocks & compute Reed-Solomon ECC
+        // Split into Reed-Solomon blocks & interleave
         int numBlocks = spec.NumBlocks;
         int shortBlockLen = spec.TotalDataBytes / numBlocks;
         int numLongBlocks = spec.TotalDataBytes % numBlocks;
@@ -141,39 +156,50 @@ public static class QrCodeGenerator
         }
 
         int size = version * 4 + 17;
-        bool[,] modules = new bool[size, size];
+        bool[,] baseModules = new bool[size, size];
         bool[,] isFunction = new bool[size, size];
 
-        DrawFunctionPatterns(modules, isFunction, version, size, spec.AlignCenters);
-        DrawCodewords(modules, isFunction, interleaved, size);
+        DrawFunctionPatterns(baseModules, isFunction, version, size, spec.AlignCenters);
+        DrawCodewords(baseModules, isFunction, interleaved, size);
 
-        // Apply Mask 0 ((row + col) % 2 == 0) and Format Info for ECC Level L (01) + Mask 0 (000)
-        for (int r = 0; r < size; r++)
+        // Evaluate all 8 ISO/IEC 18004 masks and pick the lowest penalty
+        int bestMask = 0;
+        int bestPenalty = int.MaxValue;
+        bool[,] bestModules = baseModules;
+
+        for (int mask = 0; mask < 8; mask++)
         {
-            for (int c = 0; c < size; c++)
+            bool[,] candidate = (bool[,])baseModules.Clone();
+            ApplyMask(candidate, isFunction, size, mask);
+            DrawFormatBits(candidate, isFunction, size, mask);
+            int penalty = ComputePenaltyScore(candidate, size);
+            if (penalty < bestPenalty)
             {
-                if (!isFunction[r, c] && ((r + c) % 2 == 0))
-                {
-                    modules[r, c] = !modules[r, c];
-                }
+                bestPenalty = penalty;
+                bestMask = mask;
+                bestModules = candidate;
             }
         }
-        DrawFormatBits(modules, isFunction, size, mask: 0);
-        return modules;
+
+        _ = bestMask;
+        return bestModules;
     }
 
     private static void DrawFunctionPatterns(bool[,] modules, bool[,] isFunction, int version, int size, int[] align)
     {
+        // Timing patterns (row 6 and col 6)
         for (int i = 0; i < size; i++)
         {
             SetFunctionModule(modules, isFunction, 6, i, i % 2 == 0);
             SetFunctionModule(modules, isFunction, i, 6, i % 2 == 0);
         }
 
+        // Three 7x7 finder patterns + 1-module white separator
         DrawFinderPattern(modules, isFunction, 3, 3, size);
-        DrawFinderPattern(modules, isFunction, size - 4, 3, size);
         DrawFinderPattern(modules, isFunction, 3, size - 4, size);
+        DrawFinderPattern(modules, isFunction, size - 4, 3, size);
 
+        // Alignment patterns (5x5)
         int n = align.Length;
         for (int i = 0; i < n; i++)
         {
@@ -185,22 +211,10 @@ public static class QrCodeGenerator
             }
         }
 
-        // Reserve format bits
-        for (int i = 0; i <= 8; i++)
-        {
-            if (i != 6)
-            {
-                isFunction[8, i] = true;
-                isFunction[i, 8] = true;
-            }
-        }
-        for (int i = 0; i < 8; i++)
-        {
-            isFunction[8, size - 1 - i] = true;
-            isFunction[size - 1 - i, 8] = true;
-        }
-        SetFunctionModule(modules, isFunction, size - 8, 8, true);
+        // Reserve format information areas (exact coordinates matching DrawFormatBits)
+        DrawFormatBits(modules, isFunction, size, mask: 0);
 
+        // Version information (Versions 7..40)
         if (version >= 7)
         {
             int rem = version;
@@ -217,33 +231,38 @@ public static class QrCodeGenerator
         }
     }
 
-    private static void DrawFinderPattern(bool[,] modules, bool[,] isFunction, int cy, int cx, int size)
+    private static void DrawFinderPattern(bool[,] modules, bool[,] isFunction, int centerRow, int centerCol, int size)
     {
         for (int dy = -4; dy <= 4; dy++)
         {
             for (int dx = -4; dx <= 4; dx++)
             {
-                int y = cy + dy, x = cx + dx;
-                if (y >= 0 && y < size && x >= 0 && x < size)
+                int row = centerRow + dy;
+                int col = centerCol + dx;
+                if (row >= 0 && row < size && col >= 0 && col < size)
                 {
                     int dist = Math.Max(Math.Abs(dx), Math.Abs(dy));
-                    SetFunctionModule(modules, isFunction, y, x, dist != 2 && dist != 4);
+                    SetFunctionModule(modules, isFunction, row, col, dist != 2 && dist != 4);
                 }
             }
         }
     }
 
-    private static void DrawAlignmentPattern(bool[,] modules, bool[,] isFunction, int cy, int cx)
+    private static void DrawAlignmentPattern(bool[,] modules, bool[,] isFunction, int centerRow, int centerCol)
     {
         for (int dy = -2; dy <= 2; dy++)
         {
             for (int dx = -2; dx <= 2; dx++)
             {
-                SetFunctionModule(modules, isFunction, cy + dy, cx + dx, Math.Max(Math.Abs(dx), Math.Abs(dy)) != 1);
+                SetFunctionModule(modules, isFunction, centerRow + dy, centerCol + dx, Math.Max(Math.Abs(dx), Math.Abs(dy)) != 1);
             }
         }
     }
 
+    /// <summary>
+    /// Draws both copies of the 15-bit format information + fixed dark module using strict (row, col) coordinates.
+    /// Verified against ISO/IEC 18004 Figure 25.
+    /// </summary>
     private static void DrawFormatBits(bool[,] modules, bool[,] isFunction, int size, int mask)
     {
         int data = (0b01 << 3) | mask; // ECC Level L = 01
@@ -251,14 +270,26 @@ public static class QrCodeGenerator
         for (int i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
         int bits = ((data << 10) | rem) ^ 0x5412;
 
-        for (int i = 0; i <= 5; i++) SetFunctionModule(modules, isFunction, 8, i, GetBit(bits, i));
-        SetFunctionModule(modules, isFunction, 8, 7, GetBit(bits, 6));
+        // Copy 1 (around top-left finder):
+        // Col 8 top-to-bottom gets bits 0..7 (skipping row 6 timing pattern)
+        for (int i = 0; i <= 5; i++)
+            SetFunctionModule(modules, isFunction, i, 8, GetBit(bits, i));
+        SetFunctionModule(modules, isFunction, 7, 8, GetBit(bits, 6));
         SetFunctionModule(modules, isFunction, 8, 8, GetBit(bits, 7));
-        SetFunctionModule(modules, isFunction, 7, 8, GetBit(bits, 8));
-        for (int i = 9; i < 15; i++) SetFunctionModule(modules, isFunction, 14 - i, 8, GetBit(bits, i));
+        // Row 8 right-to-left gets bits 8..14 (skipping col 6 timing pattern)
+        SetFunctionModule(modules, isFunction, 8, 7, GetBit(bits, 8));
+        for (int i = 9; i < 15; i++)
+            SetFunctionModule(modules, isFunction, 8, 14 - i, GetBit(bits, i));
 
-        for (int i = 0; i < 8; i++) SetFunctionModule(modules, isFunction, size - 1 - i, 8, GetBit(bits, i));
-        for (int i = 8; i < 15; i++) SetFunctionModule(modules, isFunction, 8, size - 15 + i, GetBit(bits, i));
+        // Copy 2:
+        // Top-right horizontal strip (row 8, right-to-left) gets bits 0..7
+        for (int i = 0; i < 8; i++)
+            SetFunctionModule(modules, isFunction, 8, size - 1 - i, GetBit(bits, i));
+        // Bottom-left vertical strip (col 8, top-to-bottom) gets bits 8..14
+        for (int i = 8; i < 15; i++)
+            SetFunctionModule(modules, isFunction, size - 15 + i, 8, GetBit(bits, i));
+
+        // Fixed dark module at (row = size - 8, col = 8)
         SetFunctionModule(modules, isFunction, size - 8, 8, true);
     }
 
@@ -272,12 +303,12 @@ public static class QrCodeGenerator
             {
                 for (int j = 0; j < 2; j++)
                 {
-                    int x = right - j;
+                    int col = right - j;
                     bool upward = ((right + 1) & 2) == 0;
-                    int y = upward ? size - 1 - vert : vert;
-                    if (!isFunction[y, x] && i < codewords.Count * 8)
+                    int row = upward ? size - 1 - vert : vert;
+                    if (!isFunction[row, col] && i < codewords.Count * 8)
                     {
-                        modules[y, x] = GetBit(codewords[i >> 3], 7 - (i & 7));
+                        modules[row, col] = GetBit(codewords[i >> 3], 7 - (i & 7));
                         i++;
                     }
                 }
@@ -285,10 +316,125 @@ public static class QrCodeGenerator
         }
     }
 
-    private static void SetFunctionModule(bool[,] modules, bool[,] isFunction, int y, int x, bool isDark)
+    private static void ApplyMask(bool[,] modules, bool[,] isFunction, int size, int mask)
     {
-        modules[y, x] = isDark;
-        isFunction[y, x] = true;
+        for (int r = 0; r < size; r++)
+        {
+            for (int c = 0; c < size; c++)
+            {
+                if (isFunction[r, c]) continue;
+                bool invert = mask switch
+                {
+                    0 => (r + c) % 2 == 0,
+                    1 => r % 2 == 0,
+                    2 => c % 3 == 0,
+                    3 => (r + c) % 3 == 0,
+                    4 => ((r / 2) + (c / 3)) % 2 == 0,
+                    5 => ((r * c) % 2) + ((r * c) % 3) == 0,
+                    6 => (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
+                    7 => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+                    _ => false
+                };
+                if (invert) modules[r, c] = !modules[r, c];
+            }
+        }
+    }
+
+    private static int ComputePenaltyScore(bool[,] modules, int size)
+    {
+        int score = 0;
+
+        // N1: adjacent same-color modules in rows and columns
+        for (int r = 0; r < size; r++)
+        {
+            int runLen = 1;
+            for (int c = 1; c < size; c++)
+            {
+                if (modules[r, c] == modules[r, c - 1])
+                {
+                    runLen++;
+                    if (runLen == 5) score += 3;
+                    else if (runLen > 5) score += 1;
+                }
+                else runLen = 1;
+            }
+        }
+        for (int c = 0; c < size; c++)
+        {
+            int runLen = 1;
+            for (int r = 1; r < size; r++)
+            {
+                if (modules[r, c] == modules[r - 1, c])
+                {
+                    runLen++;
+                    if (runLen == 5) score += 3;
+                    else if (runLen > 5) score += 1;
+                }
+                else runLen = 1;
+            }
+        }
+
+        // N2: 2x2 same-color blocks
+        for (int r = 0; r < size - 1; r++)
+        {
+            for (int c = 0; c < size - 1; c++)
+            {
+                bool v = modules[r, c];
+                if (v == modules[r, c + 1] && v == modules[r + 1, c] && v == modules[r + 1, c + 1])
+                    score += 3;
+            }
+        }
+
+        // N3: finder-like 1:1:3:1:1 patterns
+        for (int r = 0; r < size; r++)
+        {
+            for (int c = 0; c <= size - 11; c++)
+            {
+                if (IsFinderLikeRow(modules, r, c)) score += 40;
+            }
+        }
+        for (int c = 0; c < size; c++)
+        {
+            for (int r = 0; r <= size - 11; r++)
+            {
+                if (IsFinderLikeCol(modules, r, c)) score += 40;
+            }
+        }
+
+        // N4: dark/light module balance
+        int dark = 0;
+        for (int r = 0; r < size; r++)
+            for (int c = 0; c < size; c++)
+                if (modules[r, c]) dark++;
+        int total = size * size;
+        int k = Math.Abs(dark * 20 - total * 10) / total;
+        score += k * 10;
+
+        return score;
+    }
+
+    private static bool IsFinderLikeRow(bool[,] m, int r, int c)
+    {
+        bool p1 = m[r, c] && !m[r, c + 1] && m[r, c + 2] && m[r, c + 3] && m[r, c + 4] && !m[r, c + 5] && m[r, c + 6]
+                  && !m[r, c + 7] && !m[r, c + 8] && !m[r, c + 9] && !m[r, c + 10];
+        bool p2 = !m[r, c] && !m[r, c + 1] && !m[r, c + 2] && !m[r, c + 3]
+                  && m[r, c + 4] && !m[r, c + 5] && m[r, c + 6] && m[r, c + 7] && m[r, c + 8] && !m[r, c + 9] && m[r, c + 10];
+        return p1 || p2;
+    }
+
+    private static bool IsFinderLikeCol(bool[,] m, int r, int c)
+    {
+        bool p1 = m[r, c] && !m[r + 1, c] && m[r + 2, c] && m[r + 3, c] && m[r + 4, c] && !m[r + 5, c] && m[r + 6, c]
+                  && !m[r + 7, c] && !m[r + 8, c] && !m[r + 9, c] && !m[r + 10, c];
+        bool p2 = !m[r, c] && !m[r + 1, c] && !m[r + 2, c] && !m[r + 3, c]
+                  && m[r + 4, c] && !m[r + 5, c] && m[r + 6, c] && m[r + 7, c] && m[r + 8, c] && !m[r + 9, c] && m[r + 10, c];
+        return p1 || p2;
+    }
+
+    private static void SetFunctionModule(bool[,] modules, bool[,] isFunction, int row, int col, bool isDark)
+    {
+        modules[row, col] = isDark;
+        isFunction[row, col] = true;
     }
 
     private static bool GetBit(int x, int i) => ((x >> i) & 1) != 0;

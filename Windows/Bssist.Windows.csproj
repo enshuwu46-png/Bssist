@@ -10,7 +10,7 @@
     <AssemblyName>Bssist</AssemblyName>
     <RootNamespace>Bssist</RootNamespace>
     <ApplicationIcon>AppIcon.ico</ApplicationIcon>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>

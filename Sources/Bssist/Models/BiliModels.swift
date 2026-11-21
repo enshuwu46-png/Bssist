@@ -19,6 +19,8 @@ struct BiliPage: Identifiable, Hashable, Codable {
     let page: Int
     let part: String
     let duration: Int
+    var epId: Int? = nil
+    var bvid: String? = nil
 }
 
 struct BiliVideoInfo: Identifiable, Equatable {

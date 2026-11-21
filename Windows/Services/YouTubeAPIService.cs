@@ -16,21 +16,22 @@ public sealed class YouTubeAPIService
 {
     public static YouTubeAPIService Shared { get; } = new();
 
-    private const string IosUserAgent = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)";
-    private const string VrUserAgent = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    private const string IosUserAgent = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    private const string VrUserAgent = "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
 
     private readonly HttpClient _http = WineCompat.CreateHttpClient(TimeSpan.FromSeconds(14), maxConnections: 16, allowRedirect: true, autoDecompress: true);
 
     public bool IsYouTubeInput(string rawInput)
     {
-        string trimmed = rawInput.Trim();
+        string trimmed = BiliAPIService.SanitizeRawInput(rawInput);
         string lower = trimmed.ToLowerInvariant();
-        if (lower.Contains("youtube.com/") || lower.Contains("youtu.be/") || lower.Contains("youtube-nocookie.com/"))
+        if (lower.Contains("youtube.com") || lower.Contains("youtu.be") || lower.Contains("youtube-nocookie.com"))
         {
             return ExtractVideoId(trimmed) is not null;
         }
         if (!lower.StartsWith("bv") && !lower.StartsWith("av") &&
-            !lower.Contains("bilibili.com") && !lower.Contains("b23.tv") &&
+            !lower.StartsWith("ep") && !lower.StartsWith("ss") &&
+            !lower.Contains("bilibili.com") && !lower.Contains("b23.tv") && !lower.Contains("bili2233.cn") &&
             Regex.IsMatch(trimmed, @"^[A-Za-z0-9_-]{11}$"))
         {
             return true;
@@ -40,7 +41,7 @@ public sealed class YouTubeAPIService
 
     public string? ExtractVideoId(string text)
     {
-        string trimmed = text.Trim();
+        string trimmed = BiliAPIService.SanitizeRawInput(text);
         string[] patterns =
         [
             @"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})",
@@ -90,18 +91,18 @@ public sealed class YouTubeAPIService
                 ? new
                 {
                     clientName = "IOS",
-                    clientVersion = "19.45.4",
+                    clientVersion = "20.10.4",
                     deviceMake = "Apple",
                     deviceModel = "iPhone16,2",
                     osName = "iPhone",
-                    osVersion = "18.1.0.22B83",
+                    osVersion = "18.3.2.22D82",
                     hl = "zh-CN",
                     gl = "US"
                 }
                 : new
                 {
                     clientName = "ANDROID_VR",
-                    clientVersion = "1.60.19",
+                    clientVersion = "1.62.27",
                     deviceMake = "Oculus",
                     deviceModel = "Quest 3",
                     androidSdkVersion = 32,
@@ -215,7 +216,8 @@ public sealed class YouTubeAPIService
                         ? 12
                         : 13);
 
-                if (codecid == 13 && !hasFfmpeg) continue;
+                // Pure C# Mp4BoxMuxer handles ALL video/mp4 containers (AVC, HEVC, AV1) natively; only WebM needs ffmpeg
+                if (!isMp4 && !hasFfmpeg) continue;
 
                 var (qn, label) = MapYouTubeTier(height, fps, isHdr);
                 var stream = new BiliDashStream(

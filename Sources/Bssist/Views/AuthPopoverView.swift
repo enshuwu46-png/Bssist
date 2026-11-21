@@ -116,9 +116,13 @@ struct AuthPopoverView: View {
                                 .resizable()
                                 .scaledToFit()
                                 .frame(width: 134, height: 134)
-                        } else {
+                        } else if isLoading {
                             ProgressView()
                                 .controlSize(.small)
+                        } else {
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 36, weight: .light))
+                                .foregroundStyle(.gray.opacity(0.45))
                         }
                     }
 
@@ -182,18 +186,33 @@ struct AuthPopoverView: View {
         qrStatusText = "请使用哔哩哔哩客户端扫码登录"
 
         pollTask = Task {
+            let session: QRLoginSession
             do {
-                let session = try await BiliAPIService.shared.generateQRCode()
+                session = try await BiliAPIService.shared.generateQRCode()
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     self.qrKey = session.qrcodeKey
                     self.qrImage = makeQRImage(from: session.url)
                     self.isLoading = false
                 }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self.isLoading = false
+                    self.qrStatusText = "二维码加载失败，请点击刷新"
+                }
+                return
+            }
 
-                while !Task.isCancelled {
-                    try await Task.sleep(nanoseconds: 1_800_000_000)
-                    guard !Task.isCancelled else { break }
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: 1_500_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { break }
+
+                do {
                     let result = try await BiliAPIService.shared.pollQRCode(key: session.qrcodeKey)
                     switch result {
                     case .success(let cookie):
@@ -215,10 +234,9 @@ struct AuthPopoverView: View {
                     case .waiting:
                         break
                     }
-                }
-            } catch {
-                await MainActor.run {
-                    self.isLoading = false
+                } catch {
+                    // Transient poll timeout or network hiccup: keep polling instead of silently dying!
+                    continue
                 }
             }
         }

@@ -12,15 +12,15 @@ final class YouTubeAPIService {
 
     private let iosProfile = InnerTubeClientProfile(
         name: "IOS",
-        version: "19.45.4",
-        userAgent: "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+        version: "20.10.4",
+        userAgent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
         contextClient: [
             "clientName": "IOS",
-            "clientVersion": "19.45.4",
+            "clientVersion": "20.10.4",
             "deviceMake": "Apple",
             "deviceModel": "iPhone16,2",
             "osName": "iPhone",
-            "osVersion": "18.1.0.22B83",
+            "osVersion": "18.3.2.22D82",
             "hl": "zh-CN",
             "gl": "US"
         ]
@@ -28,11 +28,11 @@ final class YouTubeAPIService {
 
     private let vrProfile = InnerTubeClientProfile(
         name: "ANDROID_VR",
-        version: "1.60.19",
-        userAgent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        version: "1.62.27",
+        userAgent: "com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         contextClient: [
             "clientName": "ANDROID_VR",
-            "clientVersion": "1.60.19",
+            "clientVersion": "1.62.27",
             "deviceMake": "Oculus",
             "deviceModel": "Quest 3",
             "androidSdkVersion": 32,
@@ -46,13 +46,15 @@ final class YouTubeAPIService {
     // MARK: - Input Detection
 
     func isYouTubeInput(_ rawInput: String) -> Bool {
-        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = BiliAPIService.sanitizeRawInput(rawInput)
         let lower = trimmed.lowercased()
-        if lower.contains("youtube.com/") || lower.contains("youtu.be/") || lower.contains("youtube-nocookie.com/") {
+        if lower.contains("youtube.com") || lower.contains("youtu.be") || lower.contains("youtube-nocookie.com") {
             return extractVideoID(from: trimmed) != nil
         }
-        // Standalone 11-char YouTube ID (excluding Bilibili BV/av IDs)
-        if !lower.hasPrefix("bv") && !lower.hasPrefix("av") && !lower.contains("bilibili.com") && !lower.contains("b23.tv"),
+        // Standalone 11-char YouTube ID (excluding Bilibili BV/av/ep/ss IDs)
+        if !lower.hasPrefix("bv") && !lower.hasPrefix("av") &&
+           !lower.hasPrefix("ep") && !lower.hasPrefix("ss") &&
+           !lower.contains("bilibili.com") && !lower.contains("b23.tv") && !lower.contains("bili2233.cn"),
            trimmed.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil {
             return true
         }
@@ -60,7 +62,7 @@ final class YouTubeAPIService {
     }
 
     func extractVideoID(from text: String) -> String? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = BiliAPIService.sanitizeRawInput(text)
 
         let patterns = [
             #"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)([A-Za-z0-9_-]{11})"#,

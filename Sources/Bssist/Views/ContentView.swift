@@ -610,16 +610,20 @@ struct ContentView: View {
         }
 
         Task {
-            if let verified = await BiliAPIService.shared.fetchAccountInfo(sessdata: currentCookie) {
+            switch await BiliAPIService.shared.checkAccountInfo(sessdata: currentCookie) {
+            case .loggedIn(let verified):
                 await MainActor.run {
                     self.accountInfo = verified
                 }
-            } else {
+            case .loggedOut:
                 await MainActor.run {
                     self.accountInfo = nil
                     self.sessdata = ""
                     UserDefaults.standard.removeObject(forKey: "Bssist.sessdata")
                 }
+            case .networkError:
+                // Keep saved sessdata on transient network errors
+                break
             }
         }
     }
@@ -661,9 +665,10 @@ struct ContentView: View {
                 }
 
                 let options = try await BiliAPIService.shared.fetchQualityOptions(
-                    bvid: info.bvid,
+                    bvid: defaultPage.bvid ?? info.bvid,
                     cid: defaultPage.cid,
-                    sessdata: sessdata
+                    sessdata: sessdata,
+                    epId: defaultPage.epId
                 )
 
                 await MainActor.run {
@@ -688,9 +693,10 @@ struct ContentView: View {
         isLoadingQualities = true
         Task {
             if let options = try? await BiliAPIService.shared.fetchQualityOptions(
-                bvid: info.bvid,
+                bvid: defaultPage.bvid ?? info.bvid,
                 cid: defaultPage.cid,
-                sessdata: sessdata
+                sessdata: sessdata,
+                epId: defaultPage.epId
             ) {
                 await MainActor.run {
                     self.qualityOptions = options
@@ -721,9 +727,10 @@ struct ContentView: View {
                     }
                 } else {
                     if let pageOptions = try? await BiliAPIService.shared.fetchQualityOptions(
-                        bvid: video.bvid,
+                        bvid: page.bvid ?? video.bvid,
                         cid: page.cid,
-                        sessdata: sessdata
+                        sessdata: sessdata,
+                        epId: page.epId
                     ) {
                         let matched = pageOptions.first(where: { $0.id == baseQuality.id })
                             ?? pageOptions.first(where: { $0.isAudioOnly == baseQuality.isAudioOnly && !$0.requiresAuth })

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -11,6 +12,15 @@ namespace Bssist.Services;
 
 public sealed record QrLoginSession(string Url, string QrcodeKey);
 public sealed record BiliAccountInfo(string Uname, bool IsVip);
+
+public enum AccountCheckStatus
+{
+    LoggedIn,
+    LoggedOut,
+    NetworkError
+}
+
+public sealed record AccountCheckResult(AccountCheckStatus Status, BiliAccountInfo? Account = null);
 
 public enum QrPollState
 {
@@ -28,6 +38,7 @@ public sealed class BiliAPIService
     public const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private readonly HttpClient _http = WineCompat.CreateHttpClient(TimeSpan.FromSeconds(18), maxConnections: 16, allowRedirect: true, autoDecompress: true);
+    private readonly HttpClient _noRedirectHttp = WineCompat.CreateHttpClient(TimeSpan.FromSeconds(12), maxConnections: 8, allowRedirect: false, autoDecompress: true);
 
     private static readonly Dictionary<int, string> QualityLabels = new()
     {
@@ -47,6 +58,36 @@ public sealed class BiliAPIService
     private string? _cachedBuvid3;
     private string? _cachedBuvid4;
 
+    public static string SanitizeRawInput(string rawInput)
+    {
+        if (string.IsNullOrEmpty(rawInput)) return "";
+        // Strip zero-width spaces, BOM, directional marks copied from WeChat / Bilibili app / browsers
+        string cleaned = Regex.Replace(rawInput, @"[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]", "")
+            .Replace('\u00A0', ' ')
+            .Trim();
+
+        if (cleaned.Contains("https%3A%2F%2F", StringComparison.OrdinalIgnoreCase) ||
+            cleaned.Contains("http%3A%2F%2F", StringComparison.OrdinalIgnoreCase))
+        {
+            try { cleaned = Uri.UnescapeDataString(cleaned); } catch { }
+        }
+        return cleaned;
+    }
+
+    public static string NormalizeSessdataValue(string rawValue)
+    {
+        string v = rawValue.Trim();
+        // Fix double-encoded %252C -> %2C (often present in Bilibili crossDomain redirect URLs)
+        while (v.Contains("%252C", StringComparison.OrdinalIgnoreCase))
+        {
+            v = v.Replace("%252C", "%2C", StringComparison.OrdinalIgnoreCase);
+        }
+        v = v.Replace("%252A", "%2A", StringComparison.OrdinalIgnoreCase);
+        // Ensure raw commas are percent-encoded as %2C so Cookie header stays valid
+        v = v.Replace(",", "%2C");
+        return v;
+    }
+
     public async Task<string> BuildCookieHeaderAsync(string? sessdata)
     {
         await EnsureBuvidAsync();
@@ -65,41 +106,56 @@ public sealed class BiliAPIService
         string trimmed = sessdata?.Trim() ?? "";
         if (!string.IsNullOrEmpty(trimmed))
         {
-            if (trimmed.Contains("SESSDATA="))
+            if (trimmed.Contains("SESSDATA=", StringComparison.Ordinal))
             {
-                parts.Add(trimmed);
+                var normalizedPairs = new List<string>();
+                foreach (string seg in trimmed.Split(';', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string s = seg.Trim();
+                    if (s.StartsWith("SESSDATA=", StringComparison.Ordinal))
+                    {
+                        string val = NormalizeSessdataValue(s["SESSDATA=".Length..]);
+                        normalizedPairs.Add($"SESSDATA={val}");
+                    }
+                    else
+                    {
+                        normalizedPairs.Add(s);
+                    }
+                }
+                parts.Add(string.Join("; ", normalizedPairs));
             }
             else
             {
-                string encoded = trimmed.Replace(",", "%2C");
-                parts.Add($"SESSDATA={encoded}");
+                parts.Add($"SESSDATA={NormalizeSessdataValue(trimmed)}");
             }
         }
 
         return string.Join("; ", parts);
     }
 
-    private async Task EnsureBuvidAsync()
+    private async Task EnsureBuvidAsync(bool forceRefresh = false)
     {
-        if (!string.IsNullOrEmpty(_cachedBuvid3)) return;
+        if (!forceRefresh && !string.IsNullOrEmpty(_cachedBuvid3)) return;
 
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.bilibili.com/x/frontend/finger/spi");
-            req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-            req.Headers.TryAddWithoutValidation("Referer", "https://www.bilibili.com");
+            ApplyStandardBiliHeaders(req, "https://www.bilibili.com/");
 
             using var resp = await _http.SendAsync(req);
-            using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
-            if (doc.RootElement.TryGetProperty("data", out var d))
+            if (resp.IsSuccessStatusCode)
             {
-                _cachedBuvid3 = d.TryGetProperty("b_3", out var b3) ? b3.GetString() : null;
-                _cachedBuvid4 = d.TryGetProperty("b_4", out var b4) ? b4.GetString() : null;
+                using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+                if (doc.RootElement.TryGetProperty("data", out var d))
+                {
+                    _cachedBuvid3 = d.TryGetProperty("b_3", out var b3) ? b3.GetString() : null;
+                    _cachedBuvid4 = d.TryGetProperty("b_4", out var b4) ? b4.GetString() : null;
+                }
             }
         }
         catch
         {
-            // Fallback
+            // Fallback below
         }
 
         if (string.IsNullOrEmpty(_cachedBuvid3))
@@ -108,28 +164,142 @@ public sealed class BiliAPIService
         }
     }
 
-    public async Task<BiliVideoInfo> ResolveVideoInfoAsync(string rawInput, string? sessdata)
+    private static void ApplyStandardBiliHeaders(HttpRequestMessage req, string referer, string? cookieHeader = null)
     {
-        string working = rawInput.Trim();
-        if (string.IsNullOrEmpty(working))
-            throw new InvalidOperationException("无效的视频链接或 BV 号");
-
-        var shortMatch = Regex.Match(working, @"https?://b23\.tv/[A-Za-z0-9_-]+");
-        if (shortMatch.Success)
+        req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        req.Headers.TryAddWithoutValidation("Referer", referer);
+        req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+        req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+        if (!string.IsNullOrEmpty(cookieHeader))
         {
+            req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+        }
+    }
+
+    private async Task<JsonDocument> SendBiliJsonAsync(string url, string referer, string? sessdata)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (attempt == 1)
+            {
+                await EnsureBuvidAsync(forceRefresh: true);
+            }
+
+            string cookieHeader = await BuildCookieHeaderAsync(sessdata);
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            ApplyStandardBiliHeaders(req, referer, cookieHeader);
+
+            using var resp = await _http.SendAsync(req);
+            string body = await resp.Content.ReadAsStringAsync();
+
+            if ((int)resp.StatusCode == 412)
+            {
+                if (attempt == 0) continue;
+                throw new InvalidOperationException("触发哔哩哔哩风控 (412)，请扫码登录后重试");
+            }
+
+            if (!resp.IsSuccessStatusCode && string.IsNullOrWhiteSpace(body))
+            {
+                throw new InvalidOperationException($"哔哩哔哩接口请求失败 (HTTP {(int)resp.StatusCode})");
+            }
+
             try
             {
-                using var req = new HttpRequestMessage(HttpMethod.Get, shortMatch.Value);
+                return JsonDocument.Parse(body);
+            }
+            catch (JsonException)
+            {
+                if (attempt == 0) continue;
+                throw new InvalidOperationException($"哔哩哔哩返回非标准响应 (HTTP {(int)resp.StatusCode})，请稍后重试");
+            }
+        }
+
+        throw new InvalidOperationException("无法连接到哔哩哔哩接口");
+    }
+
+    private async Task<string> ResolveShortLinkHopByHopAsync(string shortUrl)
+    {
+        string current = shortUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+            ? shortUrl
+            : $"https://{shortUrl}";
+
+        for (int hop = 0; hop < 5; hop++)
+        {
+            if (ExtractBvid(current) is not null || ExtractBangumiId(current) is not null)
+                return current;
+
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, current);
                 req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
-                if (resp.RequestMessage?.RequestUri is not null)
+                using var resp = await _noRedirectHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+
+                if ((int)resp.StatusCode is >= 300 and < 400 && resp.Headers.Location is { } loc)
                 {
-                    working = resp.RequestMessage.RequestUri.ToString();
+                    Uri nextUri = loc.IsAbsoluteUri ? loc : new Uri(new Uri(current), loc);
+                    current = nextUri.ToString();
+                    continue;
                 }
+                break;
             }
             catch
             {
-                // Ignore redirect failure and try matching directly
+                break;
+            }
+        }
+        return current;
+    }
+
+    public static string? ExtractBvid(string text)
+    {
+        // First match strict case-sensitive BV1 + 9 chars (all real Bilibili BV IDs start with BV1)
+        var strict = Regex.Match(text, @"BV1[0-9A-Za-z]{9}");
+        if (strict.Success) return strict.Value;
+
+        // Fallback: boundary-guarded case-insensitive bv1... (prevents false matches inside hex tokens)
+        var loose = Regex.Match(text, @"(?<![0-9A-Za-z])bv1[0-9A-Za-z]{9}(?![0-9A-Za-z])", RegexOptions.IgnoreCase);
+        if (loose.Success) return "BV1" + loose.Value[3..];
+
+        // Legacy rare non-BV1 format guarded by /video/ or bvid=
+        var pathBv = Regex.Match(text, @"(?:/video/|bvid=)(BV[0-9A-Za-z]{10})", RegexOptions.IgnoreCase);
+        if (pathBv.Success) return "BV" + pathBv.Groups[1].Value[2..];
+
+        return null;
+    }
+
+    public static string? ExtractAid(string text)
+    {
+        var m = Regex.Match(text, @"(?<![A-Za-z0-9])(?:av|aid=)(\d+)", RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    public static (string Kind, long Id)? ExtractBangumiId(string text)
+    {
+        var m = Regex.Match(text, @"(?:bangumi/play/|/play/)(ep|ss)(\d+)", RegexOptions.IgnoreCase);
+        if (m.Success && long.TryParse(m.Groups[2].Value, out long id))
+            return (m.Groups[1].Value.ToLowerInvariant(), id);
+
+        var bare = Regex.Match(text, @"^(ep|ss)(\d+)$", RegexOptions.IgnoreCase);
+        if (bare.Success && long.TryParse(bare.Groups[2].Value, out long bid))
+            return (bare.Groups[1].Value.ToLowerInvariant(), bid);
+
+        return null;
+    }
+
+    public async Task<BiliVideoInfo> ResolveVideoInfoAsync(string rawInput, string? sessdata)
+    {
+        string working = SanitizeRawInput(rawInput);
+        if (string.IsNullOrEmpty(working))
+            throw new InvalidOperationException("请输入哔哩哔哩或 YouTube 视频链接");
+
+        // Expand b23.tv / bili2233.cn short URLs via direct Location header (fast & avoids web 412)
+        var shortMatch = Regex.Match(working, @"(?:https?://)?(?:b23\.tv|bili2233\.cn)/[A-Za-z0-9_-]+", RegexOptions.IgnoreCase);
+        if (shortMatch.Success && ExtractBvid(working) is null && ExtractBangumiId(working) is null)
+        {
+            string expanded = await ResolveShortLinkHopByHopAsync(shortMatch.Value);
+            if (!string.IsNullOrEmpty(expanded))
+            {
+                working = expanded;
             }
         }
 
@@ -140,34 +310,28 @@ public sealed class BiliAPIService
             pageNumber = parsedP;
         }
 
-        var bvMatch = Regex.Match(working, @"BV[0-9A-Za-z]{10}", RegexOptions.IgnoreCase);
-        if (bvMatch.Success)
+        if (ExtractBvid(working) is { } bvid)
         {
-            string bvid = "BV" + bvMatch.Value[2..];
             return await FetchVideoInfoAsync($"bvid={Uri.EscapeDataString(bvid)}", pageNumber, sessdata);
         }
 
-        var avMatch = Regex.Match(working, @"(?:av|aid=)(\d+)", RegexOptions.IgnoreCase);
-        if (avMatch.Success)
+        if (ExtractBangumiId(working) is { } bgm)
         {
-            return await FetchVideoInfoAsync($"aid={avMatch.Groups[1].Value}", pageNumber, sessdata);
+            return await FetchBangumiInfoAsync(bgm.Kind, bgm.Id, sessdata);
         }
 
-        throw new InvalidOperationException("无效的视频链接或 BV 号");
+        if (ExtractAid(working) is { } aid)
+        {
+            return await FetchVideoInfoAsync($"aid={aid}", pageNumber, sessdata);
+        }
+
+        throw new InvalidOperationException("未能识别该视频链接，请确认是否为哔哩哔哩或 YouTube 视频链接");
     }
 
     private async Task<BiliVideoInfo> FetchVideoInfoAsync(string queryParam, int pageNumber, string? sessdata)
     {
         string url = $"https://api.bilibili.com/x/web-interface/view?{queryParam}";
-        string cookieHeader = await BuildCookieHeaderAsync(sessdata);
-
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        req.Headers.TryAddWithoutValidation("Referer", "https://www.bilibili.com");
-        req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-        req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-
-        using var resp = await _http.SendAsync(req);
-        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        using var doc = await SendBiliJsonAsync(url, "https://www.bilibili.com/", sessdata);
         var root = doc.RootElement;
 
         int code = root.TryGetProperty("code", out var cProp) ? cProp.GetInt32() : -1;
@@ -200,24 +364,106 @@ public sealed class BiliAPIService
                     int page = item.TryGetProperty("page", out var pgProp) ? pgProp.GetInt32() : 1;
                     string part = item.TryGetProperty("part", out var ptProp) ? (ptProp.GetString() ?? $"第{page}集") : $"第{page}集";
                     int pDur = item.TryGetProperty("duration", out var dProp) ? dProp.GetInt32() : duration;
-                    pages.Add(new BiliPage(cid, page, part, pDur));
+                    pages.Add(new BiliPage(cid, page, part, pDur, null, bvid));
                 }
             }
         }
 
         if (pages.Count == 0 && dataObj.TryGetProperty("cid", out var singleCid))
         {
-            pages.Add(new BiliPage(singleCid.GetInt32(), 1, title, duration));
+            pages.Add(new BiliPage(singleCid.GetInt32(), 1, title, duration, null, bvid));
         }
 
         int defaultIdx = Math.Clamp(pageNumber - 1, 0, Math.Max(0, pages.Count - 1));
         return new BiliVideoInfo(bvid, aid, title, pic, ownerName, duration, pages, defaultIdx, VideoPlatform.Bilibili);
     }
 
-    public async Task<List<BiliQualityOption>> FetchQualityOptionsAsync(string bvid, int cid, string? sessdata)
+    private async Task<BiliVideoInfo> FetchBangumiInfoAsync(string kind, long id, string? sessdata)
+    {
+        string param = kind == "ep" ? $"ep_id={id}" : $"season_id={id}";
+        string url = $"https://api.bilibili.com/pgc/view/web/season?{param}";
+        using var doc = await SendBiliJsonAsync(url, $"https://www.bilibili.com/bangumi/play/{kind}{id}", sessdata);
+        var root = doc.RootElement;
+
+        int code = root.TryGetProperty("code", out var cProp) ? cProp.GetInt32() : -1;
+        if (code != 0 || !root.TryGetProperty("result", out var resObj))
+        {
+            string msg = root.TryGetProperty("message", out var mProp) ? (mProp.GetString() ?? "未找到该番剧") : "未找到该番剧";
+            throw new InvalidOperationException(msg);
+        }
+
+        string title = resObj.TryGetProperty("title", out var tProp) ? (tProp.GetString() ?? $"{kind}{id}") : $"{kind}{id}";
+        string? cover = resObj.TryGetProperty("cover", out var covProp) ? covProp.GetString()?.Replace("http://", "https://") : null;
+
+        var pages = new List<BiliPage>();
+        int defaultIdx = 0;
+        string primaryBvid = $"{kind}{id}";
+        long primaryAid = 0;
+
+        if (resObj.TryGetProperty("episodes", out var epsArr) && epsArr.ValueKind == JsonValueKind.Array)
+        {
+            int idx = 0;
+            foreach (var ep in epsArr.EnumerateArray())
+            {
+                if (!ep.TryGetProperty("cid", out var cidProp)) continue;
+                int cid = cidProp.GetInt32();
+                long epId = ep.TryGetProperty("id", out var epIdProp) ? epIdProp.GetInt64() : 0;
+                string epBvid = ep.TryGetProperty("bvid", out var bvProp) ? (bvProp.GetString() ?? "") : "";
+                long epAid = ep.TryGetProperty("aid", out var aidProp) ? aidProp.GetInt64() : 0;
+                string epTitle = ep.TryGetProperty("title", out var etProp) ? (etProp.GetString() ?? $"{idx + 1}") : $"{idx + 1}";
+                string longTitle = ep.TryGetProperty("long_title", out var ltProp) ? (ltProp.GetString() ?? "") : "";
+                string displayPart = string.IsNullOrEmpty(longTitle) ? epTitle : $"{epTitle} {longTitle}";
+                int durMs = ep.TryGetProperty("duration", out var dProp) ? dProp.GetInt32() : 0;
+                int durSec = durMs > 10000 ? durMs / 1000 : durMs;
+
+                if (idx == 0)
+                {
+                    if (!string.IsNullOrEmpty(epBvid)) primaryBvid = epBvid;
+                    primaryAid = epAid;
+                }
+                if (kind == "ep" && epId == id)
+                {
+                    defaultIdx = idx;
+                    if (!string.IsNullOrEmpty(epBvid)) primaryBvid = epBvid;
+                    primaryAid = epAid;
+                }
+
+                pages.Add(new BiliPage(cid, idx + 1, displayPart, durSec, epId > 0 ? epId : null, string.IsNullOrEmpty(epBvid) ? null : epBvid));
+                idx++;
+            }
+        }
+
+        if (pages.Count == 0)
+            throw new InvalidOperationException("该番剧暂无可下载分集");
+
+        int totalDur = pages[defaultIdx].Duration;
+        return new BiliVideoInfo(primaryBvid, primaryAid, title, cover, "哔哩哔哩番剧", totalDur, pages, defaultIdx, VideoPlatform.Bilibili);
+    }
+
+    public async Task<List<BiliQualityOption>> FetchQualityOptionsAsync(string bvid, int cid, string? sessdata, long? epId = null)
     {
         string cookieHeader = await BuildCookieHeaderAsync(sessdata);
         bool isGuest = string.IsNullOrWhiteSpace(sessdata);
+
+        if (epId is > 0)
+        {
+            string pgcUrl = $"https://api.bilibili.com/pgc/player/web/playurl?ep_id={epId.Value}&cid={cid}&qn=127&fnver=0&fnval=4048&fourk=1";
+            try
+            {
+                using var pgcDoc = await SendBiliJsonAsync(pgcUrl, $"https://www.bilibili.com/bangumi/play/ep{epId.Value}", sessdata);
+                var pgcRoot = pgcDoc.RootElement;
+                if (pgcRoot.TryGetProperty("code", out var pc) && pc.GetInt32() == 0 &&
+                    pgcRoot.TryGetProperty("result", out var pgcResult))
+                {
+                    var pgcOpts = ParsePlayUrlData(pgcResult, isGuest);
+                    if (pgcOpts.Count > 0) return pgcOpts;
+                }
+            }
+            catch
+            {
+                // Fallback to standard WBI playurl if bvid exists
+            }
+        }
 
         var rawParams = new Dictionary<string, string>
         {
@@ -239,16 +485,11 @@ public sealed class BiliAPIService
         }
 
         var signed = await WbiSigner.Shared.SignAsync(rawParams, cookieHeader, _http);
-        string query = string.Join("&", signed.Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
+        string query = string.Join("&", signed.OrderBy(k => k.Key, StringComparer.Ordinal)
+            .Select(kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}"));
         string url = $"https://api.bilibili.com/x/player/wbi/playurl?{query}";
 
-        using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        req.Headers.TryAddWithoutValidation("Referer", $"https://www.bilibili.com/video/{bvid}");
-        req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-        req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
-
-        using var resp = await _http.SendAsync(req);
-        using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
+        using var doc = await SendBiliJsonAsync(url, $"https://www.bilibili.com/video/{bvid}", sessdata);
         var root = doc.RootElement;
 
         int code = root.TryGetProperty("code", out var cProp) ? cProp.GetInt32() : -1;
@@ -258,6 +499,15 @@ public sealed class BiliAPIService
             throw new InvalidOperationException(msg);
         }
 
+        var options = ParsePlayUrlData(dataObj, isGuest);
+        if (options.Count == 0)
+            throw new InvalidOperationException("无可用视频流");
+
+        return options;
+    }
+
+    private static List<BiliQualityOption> ParsePlayUrlData(JsonElement dataObj, bool isGuest)
+    {
         var supportedQns = new List<int>();
         if (dataObj.TryGetProperty("support_formats", out var sfArr) && sfArr.ValueKind == JsonValueKind.Array)
         {
@@ -361,9 +611,6 @@ public sealed class BiliAPIService
             }
         }
 
-        if (options.Count == 0)
-            throw new InvalidOperationException("无可用视频流");
-
         return options;
     }
 
@@ -436,39 +683,53 @@ public sealed class BiliAPIService
         return new BiliDashStream(id, baseUrl, backups, codecs, bandwidth, codecid);
     }
 
-    public async Task<BiliAccountInfo?> FetchAccountInfoAsync(string? sessdata)
+    public async Task<AccountCheckResult> CheckAccountInfoAsync(string? sessdata)
     {
-        if (string.IsNullOrWhiteSpace(sessdata)) return null;
+        if (string.IsNullOrWhiteSpace(sessdata))
+            return new AccountCheckResult(AccountCheckStatus.LoggedOut);
 
         try
         {
             string cookieHeader = await BuildCookieHeaderAsync(sessdata);
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.bilibili.com/x/web-interface/nav");
-            req.Headers.TryAddWithoutValidation("Referer", "https://www.bilibili.com");
-            req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-            req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+            ApplyStandardBiliHeaders(req, "https://www.bilibili.com/", cookieHeader);
 
             using var resp = await _http.SendAsync(req);
+            if (!resp.IsSuccessStatusCode)
+                return new AccountCheckResult(AccountCheckStatus.NetworkError);
+
             using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
-            if (!doc.RootElement.TryGetProperty("data", out var d)) return null;
+            if (!doc.RootElement.TryGetProperty("data", out var d))
+                return new AccountCheckResult(AccountCheckStatus.NetworkError);
+
             bool isLogin = d.TryGetProperty("isLogin", out var lProp) && lProp.GetBoolean();
-            if (!isLogin) return null;
+            if (!isLogin)
+                return new AccountCheckResult(AccountCheckStatus.LoggedOut);
 
             string uname = d.TryGetProperty("uname", out var uProp) ? (uProp.GetString() ?? "哔哩哔哩用户") : "哔哩哔哩用户";
             bool isVip = d.TryGetProperty("vipStatus", out var vProp) && vProp.GetInt32() == 1;
-            return new BiliAccountInfo(uname, isVip);
+            return new AccountCheckResult(AccountCheckStatus.LoggedIn, new BiliAccountInfo(uname, isVip));
         }
         catch
         {
-            return null;
+            return new AccountCheckResult(AccountCheckStatus.NetworkError);
         }
+    }
+
+    public async Task<BiliAccountInfo?> FetchAccountInfoAsync(string? sessdata)
+    {
+        var res = await CheckAccountInfoAsync(sessdata);
+        return res.Account;
     }
 
     public async Task<QrLoginSession> GenerateQrCodeAsync()
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, "https://passport.bilibili.com/x/passport-login/web/qrcode/generate");
-        req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        ApplyStandardBiliHeaders(req, "https://passport.bilibili.com/");
+        req.Headers.TryAddWithoutValidation("Origin", "https://passport.bilibili.com");
+
         using var resp = await _http.SendAsync(req);
+        resp.EnsureSuccessStatusCode();
         using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
         var data = doc.RootElement.GetProperty("data");
         return new QrLoginSession(
@@ -481,7 +742,8 @@ public sealed class BiliAPIService
     {
         string url = $"https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={Uri.EscapeDataString(qrcodeKey)}";
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
-        req.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        ApplyStandardBiliHeaders(req, "https://passport.bilibili.com/");
+        req.Headers.TryAddWithoutValidation("Origin", "https://passport.bilibili.com");
 
         using var resp = await _http.SendAsync(req);
         using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
@@ -495,27 +757,49 @@ public sealed class BiliAPIService
         if (code == 0)
         {
             WbiSigner.Shared.InvalidateCache();
+            string[] keepKeys = ["SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"];
+            var cookieMap = new Dictionary<string, string>(StringComparer.Ordinal);
+
+            // 1. Primary source: canonical Set-Cookie response headers directly from passport.bilibili.com
+            if (resp.Headers.TryGetValues("Set-Cookie", out var setCookies))
+            {
+                foreach (string header in setCookies)
+                {
+                    string firstSeg = header.Split(';', 2)[0].Trim();
+                    var kv = firstSeg.Split('=', 2);
+                    if (kv.Length == 2 && keepKeys.Contains(kv[0]))
+                    {
+                        string val = kv[0] == "SESSDATA" ? NormalizeSessdataValue(kv[1]) : kv[1];
+                        cookieMap[kv[0]] = val;
+                    }
+                }
+            }
+
+            // 2. Fallback / supplement: parse data.url query params with single-level URL-decoding
+            // (prevents Go url.Values double-encoding %252C from invalidating SESSDATA!)
             if (dataObj.TryGetProperty("url", out var urlProp) && urlProp.GetString() is { } redirectUrl)
             {
                 int qIdx = redirectUrl.IndexOf('?');
                 if (qIdx >= 0)
                 {
                     string rawQuery = redirectUrl[(qIdx + 1)..];
-                    string[] keepKeys = ["SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid"];
-                    var cookiePairs = new List<string>();
                     foreach (string pair in rawQuery.Split('&', StringSplitOptions.RemoveEmptyEntries))
                     {
                         var kv = pair.Split('=', 2);
-                        if (kv.Length == 2 && keepKeys.Contains(kv[0]))
+                        if (kv.Length == 2 && keepKeys.Contains(kv[0]) && !cookieMap.ContainsKey(kv[0]))
                         {
-                            cookiePairs.Add($"{kv[0]}={kv[1]}");
+                            string decoded;
+                            try { decoded = Uri.UnescapeDataString(kv[1]); } catch { decoded = kv[1]; }
+                            cookieMap[kv[0]] = kv[0] == "SESSDATA" ? NormalizeSessdataValue(decoded) : decoded;
                         }
                     }
-                    if (cookiePairs.Count > 0)
-                    {
-                        return new QrPollResult(QrPollState.Success, string.Join("; ", cookiePairs));
-                    }
                 }
+            }
+
+            if (cookieMap.ContainsKey("SESSDATA"))
+            {
+                string cookieStr = string.Join("; ", cookieMap.Select(kv => $"{kv.Key}={kv.Value}"));
+                return new QrPollResult(QrPollState.Success, cookieStr);
             }
             return new QrPollResult(QrPollState.Waiting);
         }

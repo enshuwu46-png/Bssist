@@ -622,7 +622,7 @@
 
                     <!-- 扫码面板 -->
                     <StackPanel x:Name="AuthQrPanel">
-                        <Border Width="156" Height="156" CornerRadius="12" Background="White" HorizontalAlignment="Center" Padding="8">
+                        <Border Width="168" Height="168" CornerRadius="12" Background="White" HorizontalAlignment="Center" Padding="4">
                             <Image x:Name="QrCodeImg" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor" />
                         </Border>
                         <TextBlock x:Name="QrStatusText"

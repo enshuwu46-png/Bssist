@@ -180,15 +180,16 @@ public partial class MainWindow : Window
         try
         {
             if (!Clipboard.ContainsText()) return;
-            string clip = Clipboard.GetText().Trim();
+            string clip = BiliAPIService.SanitizeRawInput(Clipboard.GetText());
             if (string.IsNullOrEmpty(clip)) return;
 
-            bool isBili = clip.Contains("bilibili.com/video/", StringComparison.OrdinalIgnoreCase) ||
+            bool isBili = clip.Contains("bilibili.com/", StringComparison.OrdinalIgnoreCase) ||
                           clip.Contains("b23.tv/", StringComparison.OrdinalIgnoreCase) ||
-                          clip.StartsWith("BV", StringComparison.OrdinalIgnoreCase);
+                          clip.Contains("bili2233.cn/", StringComparison.OrdinalIgnoreCase) ||
+                          BiliAPIService.ExtractBvid(clip) is not null;
             bool isYt = YouTubeAPIService.Shared.IsYouTubeInput(clip) &&
-                        (clip.Contains("youtube.com/", StringComparison.OrdinalIgnoreCase) ||
-                         clip.Contains("youtu.be/", StringComparison.OrdinalIgnoreCase));
+                        (clip.Contains("youtube.com", StringComparison.OrdinalIgnoreCase) ||
+                         clip.Contains("youtu.be", StringComparison.OrdinalIgnoreCase));
 
             if ((isBili || isYt) && string.IsNullOrWhiteSpace(UrlInputBox.Text))
             {
@@ -301,7 +302,11 @@ public partial class MainWindow : Window
 
                 if (defaultPage is not null)
                 {
-                    var opts = await BiliAPIService.Shared.FetchQualityOptionsAsync(info.Bvid, defaultPage.Cid, _sessdata);
+                    var opts = await BiliAPIService.Shared.FetchQualityOptionsAsync(
+                        defaultPage.Bvid ?? info.Bvid,
+                        defaultPage.Cid,
+                        _sessdata,
+                        defaultPage.EpId);
                     ApplyQualityOptions(opts);
                 }
                 RenderResolvedVideoUI();
@@ -462,7 +467,11 @@ public partial class MainWindow : Window
         {
             try
             {
-                var opts = await BiliAPIService.Shared.FetchQualityOptionsAsync(_resolvedVideo.Bvid, page.Cid, _sessdata);
+                var opts = await BiliAPIService.Shared.FetchQualityOptionsAsync(
+                    page.Bvid ?? _resolvedVideo.Bvid,
+                    page.Cid,
+                    _sessdata,
+                    page.EpId);
                 ApplyQualityOptions(opts);
                 RenderQualityPills();
             }
@@ -525,7 +534,11 @@ public partial class MainWindow : Window
                 {
                     try
                     {
-                        var pageOpts = await BiliAPIService.Shared.FetchQualityOptionsAsync(info.Bvid, page.Cid, _sessdata);
+                        var pageOpts = await BiliAPIService.Shared.FetchQualityOptionsAsync(
+                            page.Bvid ?? info.Bvid,
+                            page.Cid,
+                            _sessdata,
+                            page.EpId);
                         var matched = pageOpts.FirstOrDefault(o => !o.RequiresAuth &&
                             (chosenQuality.IsAudioOnly ? o.IsAudioOnly : o.Qn == chosenQuality.Qn))
                             ?? pageOpts.FirstOrDefault(o => !o.RequiresAuth)
@@ -662,7 +675,18 @@ public partial class MainWindow : Window
             return;
         }
 
-        _accountInfo = await BiliAPIService.Shared.FetchAccountInfoAsync(_sessdata);
+        var res = await BiliAPIService.Shared.CheckAccountInfoAsync(_sessdata);
+        if (res.Status == AccountCheckStatus.LoggedIn)
+        {
+            _accountInfo = res.Account;
+        }
+        else if (res.Status == AccountCheckStatus.LoggedOut)
+        {
+            _accountInfo = null;
+            _sessdata = "";
+            DownloadManager.SaveConfig("BiliSessdata", "");
+        }
+        // On NetworkError: preserve _sessdata so a transient network hiccup doesn't log the user out
         UpdateAuthSummaryUI();
     }
 
@@ -806,13 +830,13 @@ public partial class MainWindow : Window
         {
             session = await BiliAPIService.Shared.GenerateQrCodeAsync();
             if (ct.IsCancellationRequested) return;
-            QrCodeImg.Source = QrCodeGenerator.CreateQrBitmap(session.Url, 200);
+            QrCodeImg.Source = QrCodeGenerator.CreateQrBitmap(session.Url, 240);
             QrStatusText.Text = "请使用哔哩哔哩客户端扫码登录";
         }
-        catch
+        catch (Exception ex)
         {
             if (!ct.IsCancellationRequested)
-                QrStatusText.Text = "二维码加载失败，请点击刷新";
+                QrStatusText.Text = $"二维码加载失败：{ex.Message}";
             return;
         }
 
@@ -864,13 +888,16 @@ public partial class MainWindow : Window
             return;
 
         int cid = _selectedCids.FirstOrDefault();
-        if (cid == 0 && _resolvedVideo.Pages.Count > 0)
-            cid = _resolvedVideo.Pages[0].Cid;
-        if (cid == 0) return;
+        var activePage = _resolvedVideo.Pages.FirstOrDefault(p => p.Cid == cid) ?? _resolvedVideo.Pages.FirstOrDefault();
+        if (activePage is null) return;
 
         try
         {
-            var opts = await BiliAPIService.Shared.FetchQualityOptionsAsync(_resolvedVideo.Bvid, cid, _sessdata);
+            var opts = await BiliAPIService.Shared.FetchQualityOptionsAsync(
+                activePage.Bvid ?? _resolvedVideo.Bvid,
+                activePage.Cid,
+                _sessdata,
+                activePage.EpId);
             _selectedQuality = opts.FirstOrDefault(o => !o.RequiresAuth) ?? opts.FirstOrDefault();
             _qualities = opts;
             RenderQualityPills();

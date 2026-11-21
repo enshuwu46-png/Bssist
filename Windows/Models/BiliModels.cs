@@ -19,7 +19,7 @@ public static class VideoPlatformExtensions
     public static string BadgeText(this VideoPlatform p) => p == VideoPlatform.YouTube ? "YouTube" : "哔哩哔哩";
 }
 
-public sealed record BiliPage(int Cid, int Page, string Part, int Duration)
+public sealed record BiliPage(int Cid, int Page, string Part, int Duration, long? EpId = null, string? Bvid = null)
 {
     public string DisplayLabel => $"第{Page}集";
 }
