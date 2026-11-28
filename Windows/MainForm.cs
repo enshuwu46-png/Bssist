@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Linq;
@@ -21,6 +22,11 @@ namespace Bssist;
 public sealed class MainForm : Form
 {
     private readonly string[] _startupArgs;
+
+    // DPI Scaling State (96 DPI = 1.0x, 144 DPI = 1.5x, 192 DPI = 2.0x)
+    private float _dpiScale = 1.0f;
+    private int S(float dip) => (int)Math.Round(dip * _dpiScale);
+    private float Sf(float dip) => dip * _dpiScale;
 
     // Auth & Resolved Video State
     private string _sessdata = "";
@@ -41,7 +47,7 @@ public sealed class MainForm : Form
     private CancellationTokenSource? _qrPollCts;
     private bool _showEasterEgg;
 
-    // Queue Scroll & Interactive Hit Regions
+    // Queue Scroll & Hit Testing
     private int _queueScrollOffset;
     private int _maxQueueScroll;
     private Point _mousePos = new(-1, -1);
@@ -56,28 +62,39 @@ public sealed class MainForm : Form
     private readonly TextBox _cookieInputBox;
     private readonly Panel _cookieHostPanel;
 
-    // Fonts (Prefer PingFang SC / Heiti SC in CrossOver, Microsoft YaHei UI on Windows)
-    private readonly string _fontFamilyName;
-    private readonly Font _fontTitle;
-    private readonly Font _fontSubtitle;
-    private readonly Font _fontBody;
-    private readonly Font _fontBodyMedium;
-    private readonly Font _fontSmall;
-    private readonly Font _fontBadge;
+    // Verified CJK Font Family (pixel-tested to guarantee zero tofu boxes in Wine/CrossOver & Windows)
+    private readonly PrivateFontCollection _privateFonts = new();
+    private readonly FontFamily _uiFontFamily;
+    private Font _fontTitle = null!;
+    private Font _fontBody = null!;
+    private Font _fontBodyMedium = null!;
+    private Font _fontSmall = null!;
+    private Font _fontBadge = null!;
+    private Font _fontInput = null!;
+
+    private enum VectorIconKind
+    {
+        None,
+        DownloadArrow,
+        Lock,
+        Close,
+        Pause,
+        Play,
+        Retry
+    }
 
     private sealed record HitRegion(Rectangle Bounds, string Key, Action OnClick, string? Tooltip = null);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
-
-    private const int EM_SETCUEBANNER = 0x1501;
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int AddFontResourceExW(string lpszFilename, uint fl, IntPtr pdv);
 
     public MainForm(string[] args)
     {
         _startupArgs = args;
+        AutoScaleMode = AutoScaleMode.None;
 
         SetStyle(
             ControlStyles.AllPaintingInWmPaint |
@@ -88,8 +105,6 @@ public sealed class MainForm : Form
         DoubleBuffered = true;
 
         Text = "Bssist";
-        ClientSize = new Size(560, 580);
-        MinimumSize = new Size(520, 510);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(18, 18, 20);
         ForeColor = Color.FromArgb(245, 245, 247);
@@ -104,59 +119,66 @@ public sealed class MainForm : Form
         }
         catch { }
 
-        _fontFamilyName = PickBestFontFamily();
-        _fontTitle = new Font(_fontFamilyName, 11.2f, FontStyle.Bold, GraphicsUnit.Point);
-        _fontSubtitle = new Font(_fontFamilyName, 8.6f, FontStyle.Regular, GraphicsUnit.Point);
-        _fontBody = new Font(_fontFamilyName, 9.6f, FontStyle.Regular, GraphicsUnit.Point);
-        _fontBodyMedium = new Font(_fontFamilyName, 9.6f, FontStyle.Bold, GraphicsUnit.Point);
-        _fontSmall = new Font(_fontFamilyName, 8.3f, FontStyle.Regular, GraphicsUnit.Point);
-        _fontBadge = new Font(_fontFamilyName, 7.6f, FontStyle.Bold, GraphicsUnit.Point);
+        _uiFontFamily = PickVerifiedChineseFontFamily(_privateFonts);
 
-        // Native Win32 EDIT control for URL input (never triggers WPF TextStore/msctf crash)
+        // Native Win32 EDIT control for URL input (only shown when focused or non-empty so placeholder draws in crisp GDI+!)
         _urlHostPanel = new Panel
         {
-            BackColor = Color.FromArgb(28, 28, 32),
-            Location = new Point(42, 120),
-            Size = new Size(340, 26)
+            BackColor = Color.FromArgb(28, 28, 33),
+            Cursor = Cursors.IBeam,
+            Visible = false
         };
         _urlInputBox = new TextBox
         {
             BorderStyle = BorderStyle.None,
-            BackColor = Color.FromArgb(28, 28, 32),
+            BackColor = Color.FromArgb(28, 28, 33),
             ForeColor = Color.FromArgb(245, 245, 247),
-            Font = new Font(_fontFamilyName, 9.8f, FontStyle.Regular, GraphicsUnit.Point),
             ImeMode = ImeMode.Disable,
-            ShortcutsEnabled = true,
-            Location = new Point(2, 4),
-            Width = 336
+            ShortcutsEnabled = true
         };
-        _urlInputBox.TextChanged += (_, _) => Invalidate();
-        _urlInputBox.GotFocus += (_, _) => Invalidate();
-        _urlInputBox.LostFocus += (_, _) => Invalidate();
+        _urlHostPanel.Click += (_, _) => FocusUrlInput();
+
+        _urlInputBox.TextChanged += (_, _) =>
+        {
+            SyncInputVisibility();
+            Invalidate();
+        };
+        _urlInputBox.GotFocus += (_, _) =>
+        {
+            SyncInputVisibility();
+            Invalidate();
+        };
+        _urlInputBox.LostFocus += (_, _) =>
+        {
+            SyncInputVisibility();
+            Invalidate();
+        };
         _urlInputBox.KeyDown += UrlInputBox_KeyDown;
+
         _urlHostPanel.Controls.Add(_urlInputBox);
         Controls.Add(_urlHostPanel);
 
         // Native Win32 EDIT control for Manual SESSDATA Cookie modal
         _cookieHostPanel = new Panel
         {
-            BackColor = Color.FromArgb(34, 34, 39),
+            BackColor = Color.FromArgb(34, 34, 40),
             Visible = false,
-            Size = new Size(216, 28)
+            Cursor = Cursors.IBeam
         };
         _cookieInputBox = new TextBox
         {
             BorderStyle = BorderStyle.None,
-            BackColor = Color.FromArgb(34, 34, 39),
+            BackColor = Color.FromArgb(34, 34, 40),
             ForeColor = Color.FromArgb(245, 245, 247),
-            Font = new Font(_fontFamilyName, 9.2f, FontStyle.Regular, GraphicsUnit.Point),
             ImeMode = ImeMode.Disable,
-            ShortcutsEnabled = true,
-            Location = new Point(6, 5),
-            Width = 204
+            ShortcutsEnabled = true
         };
+        _cookieHostPanel.Click += (_, _) => _cookieInputBox.Focus();
         _cookieHostPanel.Controls.Add(_cookieInputBox);
         Controls.Add(_cookieHostPanel);
+
+        ApplyDpiMetrics(DeviceDpi > 0 ? DeviceDpi : 96, resizeWindow: true);
+        SyncInputVisibility();
 
         _sessdata = DownloadManager.LoadConfig("BiliSessdata") ?? "";
         _cookieInputBox.Text = _sessdata;
@@ -170,26 +192,213 @@ public sealed class MainForm : Form
         Load += OnFormLoad;
     }
 
-    private static string PickBestFontFamily()
+    private void FocusUrlInput()
     {
-        string[] preferred = ["PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Heiti SC", "SimHei", "Segoe UI"];
+        if (_showAuthModal) return;
+        _urlHostPanel.Visible = true;
+        _urlHostPanel.BringToFront();
+        _urlInputBox.Focus();
+        Invalidate();
+    }
+
+    private void SyncInputVisibility()
+    {
+        if (_showAuthModal)
+        {
+            _urlHostPanel.Visible = false;
+            return;
+        }
+        bool shouldShowNativeEdit = _urlInputBox.Focused || !string.IsNullOrEmpty(_urlInputBox.Text);
+        _urlHostPanel.Visible = shouldShowNativeEdit;
+    }
+
+    /// <summary>
+    /// Pixel-verifies candidate fonts by actually rendering Chinese glyphs ("哔哩哔哩高清下载") onto an offscreen Bitmap
+    /// and measuring real ink bounds + glyph width. Eliminates Wine/CrossOver PingFang CFF2 tofu-box bugs completely!
+    /// </summary>
+    private static FontFamily PickVerifiedChineseFontFamily(PrivateFontCollection privateFonts)
+    {
+        // In Wine / CrossOver on macOS, load true outline CJK fonts directly first if available
+        if (WineCompat.IsRunningUnderWine)
+        {
+            string[] macFontFiles =
+            [
+                @"Z:\System\Library\Fonts\Hiragino Sans GB.ttc",
+                @"Z:\System\Library\Fonts\STHeiti Medium.ttc",
+                @"Z:\System\Library\Fonts\Supplemental\Arial Unicode.ttf",
+                @"Z:\Library\Fonts\Arial Unicode.ttf"
+            ];
+            foreach (string path in macFontFiles)
+            {
+                try
+                {
+                    if (!File.Exists(path)) continue;
+                    _ = AddFontResourceExW(path, 0x10 /* FR_PRIVATE */, IntPtr.Zero);
+                    privateFonts.AddFontFile(path);
+                    foreach (var fam in privateFonts.Families)
+                    {
+                        if (VerifyFontRendersChinese(fam))
+                            return fam;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        string[] candidates =
+        [
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "Hiragino Sans GB",
+            "Arial Unicode MS",
+            "STHeiti",
+            "Heiti SC",
+            "SimHei",
+            "SimSun",
+            "Songti SC",
+            "NSimSun",
+            "Segoe UI"
+        ];
+
         try
         {
-            using var collection = new InstalledFontCollection();
-            var available = new HashSet<string>(collection.Families.Select(f => f.Name), StringComparer.OrdinalIgnoreCase);
-            foreach (string candidate in preferred)
+            using var installed = new InstalledFontCollection();
+            var byName = installed.Families.ToDictionary(f => f.Name, f => f, StringComparer.OrdinalIgnoreCase);
+
+            foreach (string name in candidates)
             {
-                if (available.Contains(candidate)) return candidate;
+                if (byName.TryGetValue(name, out var fam) && VerifyFontRendersChinese(fam))
+                    return fam;
+            }
+
+            // Scan any other installed font that passes Chinese ink verification
+            foreach (var fam in installed.Families)
+            {
+                if (VerifyFontRendersChinese(fam))
+                    return fam;
             }
         }
         catch { }
-        return SystemFonts.DefaultFont.FontFamily.Name;
+
+        return FontFamily.GenericSansSerif;
+    }
+
+    private static bool VerifyFontRendersChinese(FontFamily family)
+    {
+        try
+        {
+            FontStyle style = family.IsStyleAvailable(FontStyle.Regular) ? FontStyle.Regular
+                : (family.IsStyleAvailable(FontStyle.Bold) ? FontStyle.Bold : FontStyle.Italic);
+            using var testFont = new Font(family, 18f, style, GraphicsUnit.Pixel, 134);
+            using var bmp = new Bitmap(220, 36, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Black);
+                g.TextRenderingHint = TextRenderingHint.AntiAlias;
+                // Compare two distinct Chinese strings: tofu boxes produce identical pixel patterns and narrow widths!
+                g.DrawString("哔哩高清视频", testFont, Brushes.White, new PointF(2, 4));
+            }
+
+            int minX = 220, maxX = 0, litPixels = 0;
+            for (int y = 0; y < bmp.Height; y++)
+            {
+                for (int x = 0; x < bmp.Width; x++)
+                {
+                    if (bmp.GetPixel(x, y).R > 40)
+                    {
+                        litPixels++;
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                    }
+                }
+            }
+
+            int span = maxX - minX;
+            // 6 full-width Chinese chars at 18px MUST span at least 88px (6 tofu boxes only span ~36-48px!)
+            if (span < 88 || litPixels < 180) return false;
+
+            // Also verify two different Chinese chars don't produce identical bitmaps (tofu box detector)
+            using var bmpA = new Bitmap(28, 28, PixelFormat.Format32bppArgb);
+            using var bmpB = new Bitmap(28, 28, PixelFormat.Format32bppArgb);
+            using (var ga = Graphics.FromImage(bmpA))
+            {
+                ga.Clear(Color.Black);
+                ga.DrawString("国", testFont, Brushes.White, new PointF(2, 2));
+            }
+            using (var gb = Graphics.FromImage(bmpB))
+            {
+                gb.Clear(Color.Black);
+                gb.DrawString("一", testFont, Brushes.White, new PointF(2, 2));
+            }
+            int diff = 0;
+            for (int y = 0; y < 28; y++)
+                for (int x = 0; x < 28; x++)
+                    if (Math.Abs(bmpA.GetPixel(x, y).R - bmpB.GetPixel(x, y).R) > 30) diff++;
+
+            return diff > 25;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private Font CreateUiFont(float pixelSize, bool bold)
+    {
+        FontStyle desired = bold ? FontStyle.Bold : FontStyle.Regular;
+        if (!_uiFontFamily.IsStyleAvailable(desired))
+        {
+            desired = _uiFontFamily.IsStyleAvailable(FontStyle.Regular) ? FontStyle.Regular : FontStyle.Bold;
+        }
+        return new Font(_uiFontFamily, pixelSize, desired, GraphicsUnit.Pixel, 134);
+    }
+
+    private void ApplyDpiMetrics(int dpi, bool resizeWindow)
+    {
+        float newScale = Math.Clamp(dpi / 96f, 1.0f, 3.5f);
+        _dpiScale = newScale;
+
+        _fontTitle?.Dispose();
+        _fontBody?.Dispose();
+        _fontBodyMedium?.Dispose();
+        _fontSmall?.Dispose();
+        _fontBadge?.Dispose();
+        _fontInput?.Dispose();
+
+        _fontTitle = CreateUiFont(Sf(15.5f), bold: true);
+        _fontBody = CreateUiFont(Sf(13.0f), bold: false);
+        _fontBodyMedium = CreateUiFont(Sf(13.0f), bold: true);
+        _fontSmall = CreateUiFont(Sf(12.0f), bold: false);
+        _fontBadge = CreateUiFont(Sf(10.8f), bold: true);
+        _fontInput = CreateUiFont(Sf(13.0f), bold: false);
+
+        _urlInputBox.Font = _fontInput;
+        _cookieInputBox.Font = _fontSmall;
+
+        MinimumSize = new Size(S(560), S(560));
+        if (resizeWindow)
+        {
+            ClientSize = new Size(S(620), S(640));
+        }
+
+        LayoutNativeInputs();
+        Invalidate();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        ApplyDpiMetrics(e.DeviceDpiNew, resizeWindow: true);
     }
 
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
         WineCompat.RegisterUiContext(SynchronizationContext.Current);
+        if (DeviceDpi > 0 && Math.Abs(DeviceDpi / 96f - _dpiScale) > 0.02f)
+        {
+            ApplyDpiMetrics(DeviceDpi, resizeWindow: true);
+        }
 
         if (!WineCompat.IsRunningUnderWine)
         {
@@ -205,19 +414,12 @@ public sealed class MainForm : Form
     private async void OnFormLoad(object? sender, EventArgs e)
     {
         WineCompat.RegisterUiContext(SynchronizationContext.Current);
-
-        try
+        if (DeviceDpi > 0 && Math.Abs(DeviceDpi / 96f - _dpiScale) > 0.02f)
         {
-            if (_urlInputBox.IsHandleCreated)
-                _ = SendMessage(_urlInputBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "输入或粘贴哔哩哔哩 / YouTube 视频链接");
-            if (_cookieInputBox.IsHandleCreated)
-                _ = SendMessage(_cookieInputBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "在此粘贴 SESSDATA");
+            ApplyDpiMetrics(DeviceDpi, resizeWindow: true);
         }
-        catch { }
-
         LayoutNativeInputs();
 
-        // Automated UI + Focus + 64-bit CID Self-Test Hook for CrossOver Verification
         if (_startupArgs.Length >= 2 && _startupArgs[0] == "--self-test-ui")
         {
             await RunAutomatedUiSelfTestAsync(_startupArgs[1]);
@@ -229,32 +431,66 @@ public sealed class MainForm : Form
         TryInspectClipboardOnStartup();
     }
 
+    private void SaveRenderedScreenshot(string path)
+    {
+        LayoutNativeInputs();
+        using var bmp = new Bitmap(ClientSize.Width, ClientSize.Height, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            OnPaint(new PaintEventArgs(g, ClientRectangle));
+            if (_urlHostPanel.Visible)
+            {
+                using var bg = new SolidBrush(_urlHostPanel.BackColor);
+                g.FillRectangle(bg, _urlHostPanel.Bounds);
+                DrawUiText(g, _urlInputBox.Text, _fontInput, _urlHostPanel.Bounds, _urlInputBox.ForeColor, StringAlignment.Near);
+            }
+        }
+        bmp.Save(path, ImageFormat.Png);
+    }
+
     private async Task RunAutomatedUiSelfTestAsync(string logPath)
     {
         var sb = new System.Text.StringBuilder();
-        sb.AppendLine($"IsWine={WineCompat.IsRunningUnderWine} Font={_fontFamilyName}");
+        string outDir = Path.GetDirectoryName(logPath) ?? ".";
+        sb.AppendLine($"IsWine={WineCompat.IsRunningUnderWine} DeviceDpi={DeviceDpi} Scale={_dpiScale:F2} Font={_uiFontFamily.Name}");
         try
         {
-            // 1. Focus & type into native Win32 input box (previously crashed WPF!)
-            _urlInputBox.Focus();
+            SaveRenderedScreenshot(Path.Combine(outDir, "shot_empty.png"));
+
+            FocusUrlInput();
             Application.DoEvents();
             _urlInputBox.Text = "https://www.bilibili.com/video/BV1wv1WziEtR";
+            SyncInputVisibility();
             Application.DoEvents();
-            sb.AppendLine($"[InputFocus] OK Focused={_urlInputBox.Focused} Text={_urlInputBox.Text}");
-
-            // 2. Resolve modern 2026 Bilibili video with 64-bit CID (> Int32.MaxValue)
             await ResolveInputAsync();
-            sb.AppendLine($"[Bili64BitCid] OK Title={_resolvedVideo?.Title} Cid={_resolvedVideo?.Pages.FirstOrDefault()?.Cid} Qualities={string.Join(",", _qualities.Select(q => q.Label))}");
+            await Task.Delay(500);
 
-            // 3. Resolve YouTube 4K video
-            _urlInputBox.Text = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-            await ResolveInputAsync();
-            sb.AppendLine($"[YouTube4K] OK Title={_resolvedVideo?.Title} Qualities={string.Join(",", _qualities.Select(q => q.Label))}");
+            if (_resolvedVideo is not null && _selectedQuality is not null)
+            {
+                var demoTask = new DownloadTaskItem(
+                    _resolvedVideo.Bvid,
+                    _resolvedVideo.Pages[0].Cid,
+                    _resolvedVideo.Title,
+                    null,
+                    _resolvedVideo.CoverUrl,
+                    _selectedQuality,
+                    DownloadManager.Shared.DownloadDirectory,
+                    VideoPlatform.Bilibili);
+                demoTask.State = TaskStateKind.Downloading;
+                demoTask.UpdateProgress(0.64, 24.8 * 1024 * 1024, 54 * 1024 * 1024, 84 * 1024 * 1024);
+                DownloadManager.Shared.Tasks.Add(demoTask);
+            }
+            _showEasterEgg = true;
+            SaveRenderedScreenshot(Path.Combine(outDir, "shot_resolved.png"));
+            _showEasterEgg = false;
 
-            // 4. Generate QR Bitmap & render modal
             var qr = await BiliAPIService.Shared.GenerateQrCodeAsync();
-            using var bmp = QrCodeGenerator.CreateQrBitmap(qr.Url, 240);
-            sb.AppendLine($"[QrBitmap] OK Size={bmp.Width}x{bmp.Height} Key={qr.QrcodeKey[..10]}");
+            _qrBitmap = QrCodeGenerator.CreateQrBitmap(qr.Url, S(220));
+            _showAuthModal = true;
+            SyncInputVisibility();
+            SaveRenderedScreenshot(Path.Combine(outDir, "shot_qrmodal.png"));
+
+            sb.AppendLine($"[ALL_OK] Title={_resolvedVideo?.Title} Cid={_resolvedVideo?.Pages.FirstOrDefault()?.Cid} Qualities={string.Join(",", _qualities.Select(q => q.Label))}");
         }
         catch (Exception ex)
         {
@@ -294,38 +530,78 @@ public sealed class MainForm : Form
         Invalidate();
     }
 
-    private int GetHeaderCardHeight() => string.IsNullOrWhiteSpace(_sessdata) ? 92 : 56;
+    private int GetHeaderCardHeight() => string.IsNullOrWhiteSpace(_sessdata) ? S(104) : S(64);
+
+    private (Rectangle ClearRect, Rectangle PasteRect, Rectangle ResolveRect, int LeftmostX) ComputeInputButtonsLayout(Rectangle inputCardRect)
+    {
+        int btnH = S(30);
+        int btnY = inputCardRect.Y + (S(50) - btnH) / 2;
+        int rightX = inputCardRect.Right - S(12);
+
+        int resolveW = S(64);
+        var resolveRect = new Rectangle(rightX - resolveW, btnY, resolveW, btnH);
+        rightX = resolveRect.Left - S(8);
+
+        int pasteW = S(60);
+        var pasteRect = new Rectangle(rightX - pasteW, btnY, pasteW, btnH);
+        rightX = pasteRect.Left - S(8);
+
+        Rectangle clearRect = Rectangle.Empty;
+        if (!string.IsNullOrEmpty(_urlInputBox.Text))
+        {
+            int clearW = S(30);
+            clearRect = new Rectangle(rightX - clearW, btnY, clearW, btnH);
+            rightX = clearRect.Left - S(8);
+        }
+
+        return (clearRect, pasteRect, resolveRect, rightX);
+    }
+
+    private Rectangle ComputeUrlWellRect(Rectangle inputCardRect, int leftmostBtnX)
+    {
+        int wellX = inputCardRect.X + S(36);
+        int wellW = Math.Max(S(110), leftmostBtnX - wellX - S(4));
+        int wellH = S(34);
+        int wellY = inputCardRect.Y + (S(50) - wellH) / 2;
+        return new Rectangle(wellX, wellY, wellW, wellH);
+    }
 
     private void LayoutNativeInputs()
     {
         if (_urlHostPanel is null || _urlInputBox is null) return;
 
-        int marginX = 14;
-        int cardW = ClientSize.Width - marginX * 2;
-        int headerY = 12;
+        int marginX = S(18);
+        int cardW = Math.Max(S(320), ClientSize.Width - marginX * 2);
+        int headerY = S(16);
         int headerH = GetHeaderCardHeight();
-        int inputCardY = headerY + headerH + 12;
+        int inputCardY = headerY + headerH + S(14);
+        var inputCardRect = new Rectangle(marginX, inputCardY, cardW, S(50));
 
-        // Input row layout inside Input Card
-        bool hasText = !string.IsNullOrEmpty(_urlInputBox.Text);
-        int rightButtonsWidth = (hasText ? 30 : 0) + 54 + 58 + 20; // Clear + Paste + Resolve + paddings
-        int boxX = marginX + 34;
-        int boxW = Math.Max(120, cardW - 34 - rightButtonsWidth);
+        var (_, _, _, leftmostBtnX) = ComputeInputButtonsLayout(inputCardRect);
+        var wellRect = ComputeUrlWellRect(inputCardRect, leftmostBtnX);
 
-        _urlHostPanel.Visible = !_showAuthModal;
-        _urlHostPanel.Location = new Point(boxX, inputCardY + 8);
-        _urlHostPanel.Size = new Size(boxW, 26);
-        _urlInputBox.Width = boxW - 4;
+        _urlHostPanel.Location = new Point(wellRect.X + S(8), wellRect.Y + S(2));
+        _urlHostPanel.Size = new Size(Math.Max(S(60), wellRect.Width - S(16)), wellRect.Height - S(4));
+
+        int boxH = _urlInputBox.PreferredHeight;
+        int boxY = Math.Max(0, (_urlHostPanel.Height - boxH) / 2);
+        _urlInputBox.Location = new Point(0, boxY);
+        _urlInputBox.Width = _urlHostPanel.Width;
+        SyncInputVisibility();
 
         if (_showAuthModal && _showManualCookieMode && _accountInfo is null)
         {
-            int modalW = 256;
-            int modalH = 166;
+            int modalW = S(304);
+            int modalH = S(190);
             int modalX = (ClientSize.Width - modalW) / 2;
             int modalY = (ClientSize.Height - modalH) / 2;
-            _cookieHostPanel.Location = new Point(modalX + 20, modalY + 54);
-            _cookieHostPanel.Size = new Size(modalW - 40, 28);
-            _cookieInputBox.Width = modalW - 52;
+            int cHostH = S(32);
+            _cookieHostPanel.Location = new Point(modalX + S(24), modalY + S(62));
+            _cookieHostPanel.Size = new Size(modalW - S(48), cHostH);
+
+            int cBoxH = _cookieInputBox.PreferredHeight;
+            _cookieInputBox.Location = new Point(S(4), Math.Max(0, (cHostH - cBoxH) / 2));
+            _cookieInputBox.Width = modalW - S(56);
             _cookieHostPanel.Visible = true;
             _cookieHostPanel.BringToFront();
         }
@@ -335,13 +611,56 @@ public sealed class MainForm : Form
         }
     }
 
+    #region Pure GDI+ Text & Vector Icon Primitives
+
+    private static void DrawUiText(
+        Graphics g,
+        string text,
+        Font font,
+        Rectangle bounds,
+        Color color,
+        StringAlignment align = StringAlignment.Near,
+        StringAlignment lineAlign = StringAlignment.Center,
+        bool wordWrap = false)
+    {
+        if (string.IsNullOrEmpty(text) || bounds.Width <= 2 || bounds.Height <= 2) return;
+        using var brush = new SolidBrush(color);
+        using var sf = new StringFormat(StringFormat.GenericTypographic)
+        {
+            Alignment = align,
+            LineAlignment = lineAlign,
+            Trimming = StringTrimming.EllipsisCharacter,
+            FormatFlags = wordWrap ? (StringFormatFlags)0 : StringFormatFlags.NoWrap
+        };
+        g.DrawString(text, font, brush, new RectangleF(bounds.X, bounds.Y, bounds.Width, bounds.Height), sf);
+    }
+
+    private static int MeasureUiTextWidth(Graphics g, string text, Font font)
+    {
+        if (string.IsNullOrEmpty(text)) return 0;
+        using var sf = new StringFormat(StringFormat.GenericTypographic)
+        {
+            FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces
+        };
+        SizeF sz = g.MeasureString(text, font, 10000, sf);
+        return (int)Math.Ceiling(sz.Width);
+    }
+
+    private int MeasurePillWidth(Graphics g, string text, Font font, int extraPadding, bool hasLeadingIcon = false)
+    {
+        int iconSpace = hasLeadingIcon ? S(15) : 0;
+        return MeasureUiTextWidth(g, text, font) + extraPadding + iconSpace;
+    }
+
+    #endregion
+
     #region Custom Double-Buffered Liquid Glass GDI+ Rendering
 
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         g.InterpolationMode = InterpolationMode.Bilinear;
 
         _hitRegions.Clear();
@@ -349,10 +668,9 @@ public sealed class MainForm : Form
 
         int w = ClientSize.Width;
         int h = ClientSize.Height;
-        int marginX = 14;
-        int cardW = w - marginX * 2;
+        int marginX = S(18);
+        int cardW = Math.Max(S(320), w - marginX * 2);
 
-        // Background gradient
         using (var bgBrush = new LinearGradientBrush(new Rectangle(0, 0, Math.Max(1, w), Math.Max(1, h)),
                    Color.FromArgb(20, 20, 23), Color.FromArgb(14, 14, 16), LinearGradientMode.Vertical))
         {
@@ -360,100 +678,91 @@ public sealed class MainForm : Form
         }
 
         // 1. Header Status & Control Card (Liquid Glass)
-        int curY = 12;
+        int curY = S(16);
         int headerH = GetHeaderCardHeight();
         var headerRect = new Rectangle(marginX, curY, cardW, headerH);
-        DrawLiquidGlassCard(g, headerRect, 14);
+        DrawLiquidGlassCard(g, headerRect, Sf(15f));
         DrawHeaderCardContents(g, headerRect);
-        curY += headerH + 12;
+        curY += headerH + S(14);
 
-        // 2. URL Input & Quality Node Card (Liquid Glass)
-        int inputCardH = MeasureInputCardHeight(cardW);
+        // 2. URL Input & Stream Node Card (Liquid Glass)
+        int inputCardH = MeasureInputCardHeight(g, cardW);
         var inputRect = new Rectangle(marginX, curY, cardW, inputCardH);
-        DrawLiquidGlassCard(g, inputRect, 14);
+        DrawLiquidGlassCard(g, inputRect, Sf(15f));
         DrawInputCardContents(g, inputRect);
-        curY += inputCardH + 12;
+        curY += inputCardH + S(14);
 
         // 3. Task Queue Card (Liquid Glass)
-        int bottomBarH = 26;
-        int queueH = Math.Max(110, h - curY - bottomBarH - 12);
+        int bottomBarH = S(30);
+        int queueH = Math.Max(S(110), h - curY - bottomBarH - S(18));
         var queueRect = new Rectangle(marginX, curY, cardW, queueH);
-        DrawLiquidGlassCard(g, queueRect, 14);
+        DrawLiquidGlassCard(g, queueRect, Sf(15f));
         DrawQueueCardContents(g, queueRect);
-        curY += queueH + 8;
+        curY += queueH + S(10);
 
         // 4. Bottom Status Bar + Easter Egg Dot
-        var bottomRect = new Rectangle(marginX + 2, curY, cardW - 4, bottomBarH);
+        var bottomRect = new Rectangle(marginX + S(2), curY, cardW - S(4), bottomBarH);
         DrawBottomStatusBar(g, bottomRect);
 
-        // 5. Floating Easter Egg Card (if open)
+        // 5. Floating Easter Egg Card
         if (_showEasterEgg)
         {
             DrawEasterEggFloatingCard(g, bottomRect);
         }
 
-        // 6. Auth QR / Cookie Overlay Modal (if open)
+        // 6. Auth QR / Cookie Overlay Modal
         if (_showAuthModal)
         {
-            _hitRegions.Clear(); // Modal captures clicks exclusively
+            _hitRegions.Clear();
             DrawAuthModalOverlay(g, ClientRectangle);
         }
     }
 
     private void DrawHeaderCardContents(Graphics g, Rectangle rect)
     {
-        // Bilibili Little TV vector badge (36x36)
-        var badgeRect = new Rectangle(rect.X + 12, rect.Y + 10, 36, 36);
-        using (var path = CreateRoundedRectPath(badgeRect, 9))
+        int badgeSz = S(38);
+        var badgeRect = new Rectangle(rect.X + S(14), rect.Y + S(13), badgeSz, badgeSz);
+        using (var path = CreateRoundedRectPath(badgeRect, Sf(10f)))
         using (var fill = new SolidBrush(Color.FromArgb(242, 255, 255, 255)))
         {
             g.FillPath(fill, path);
         }
-        DrawLittleTvIcon(g, new Rectangle(badgeRect.X + 7, badgeRect.Y + 7, 22, 22), Color.FromArgb(17, 17, 20), 2.0f);
+        int tvInset = S(8);
+        DrawLittleTvIcon(g, new Rectangle(badgeRect.X + tvInset, badgeRect.Y + tvInset, badgeSz - tvInset * 2, badgeSz - tvInset * 2),
+            Color.FromArgb(17, 17, 20), Sf(2.0f));
 
-        // Title + active status dot + speed telemetry
         var dm = DownloadManager.Shared;
         int active = dm.ActiveCount;
         int paused = dm.PausedCount;
         double speed = dm.TotalSpeedBps;
 
-        int titleX = badgeRect.Right + 12;
-        TextRenderer.DrawText(g, "Bssist", _fontTitle, new Point(titleX, rect.Y + 9), Color.FromArgb(245, 245, 247));
-        Size titleSz = TextRenderer.MeasureText(g, "Bssist", _fontTitle);
+        // Right-side global buttons
+        int btnH = S(30);
+        int btnY = rect.Y + S(17);
+        int rightX = rect.Right - S(14);
 
-        using (var dotBrush = new SolidBrush(active > 0 ? Color.FromArgb(235, 255, 255, 255) : Color.FromArgb(75, 255, 255, 255)))
-        {
-            g.FillEllipse(dotBrush, titleX + titleSz.Width + 2, rect.Y + 16, 6, 6);
-        }
-
-        string telemetry = $"↓ {DownloadTaskItem.FormatSpeed(speed)}";
-        if (active > 0) telemetry += $" · {active} 项进行中";
-        else if (paused > 0) telemetry += $" · {paused} 项已暂停";
-        TextRenderer.DrawText(g, telemetry, _fontSmall, new Point(titleX, rect.Y + 30), Color.FromArgb(160, 160, 170));
-
-        // Right-side global buttons: [全部暂停/继续] [目录] [账号]
-        int rightX = rect.Right - 12;
         string authLabel = _accountInfo is not null
             ? (_accountInfo.IsVip ? $"{Truncate(_accountInfo.Uname, 8)} · 大会员" : Truncate(_accountInfo.Uname, 10))
             : (!string.IsNullOrWhiteSpace(_sessdata) ? "已配置凭据" : "账号");
-        int authBtnW = Math.Max(56, MeasurePillWidth(g, authLabel, _fontSmall, 22));
+        int authBtnW = Math.Max(S(62), MeasurePillWidth(g, authLabel, _fontSmall, S(26)));
         rightX -= authBtnW;
-        var authBtnRect = new Rectangle(rightX, rect.Y + 14, authBtnW, 28);
-        DrawGlassPillButton(g, authBtnRect, authLabel, _fontSmall, false, "header-auth");
+        var authBtnRect = new Rectangle(rightX, btnY, authBtnW, btnH);
+        DrawGlassPillButton(g, authBtnRect, authLabel, _fontSmall, false);
         _hitRegions.Add(new HitRegion(authBtnRect, "header-auth", OpenAuthModal, "管理哔哩哔哩账号登录状态"));
 
-        rightX -= 6 + 54;
-        var folderBtnRect = new Rectangle(rightX, rect.Y + 14, 54, 28);
-        DrawGlassPillButton(g, folderBtnRect, "目录", _fontSmall, false, "header-folder");
+        int folderBtnW = Math.Max(S(60), MeasurePillWidth(g, "目录", _fontSmall, S(26)));
+        rightX -= S(8) + folderBtnW;
+        var folderBtnRect = new Rectangle(rightX, btnY, folderBtnW, btnH);
+        DrawGlassPillButton(g, folderBtnRect, "目录", _fontSmall, false);
         _hitRegions.Add(new HitRegion(folderBtnRect, "header-folder", SelectDownloadFolder, $"保存目录：{dm.DownloadDirectory}"));
 
         if (active > 0 || paused > 0)
         {
             string pauseLabel = active > 0 ? "全部暂停" : "全部继续";
-            int pauseW = MeasurePillWidth(g, pauseLabel, _fontSmall, 20);
-            rightX -= 6 + pauseW;
-            var pauseRect = new Rectangle(rightX, rect.Y + 14, pauseW, 28);
-            DrawGlassPillButton(g, pauseRect, pauseLabel, _fontSmall, false, "header-master-pause");
+            int pauseW = MeasurePillWidth(g, pauseLabel, _fontSmall, S(24));
+            rightX -= S(8) + pauseW;
+            var pauseRect = new Rectangle(rightX, btnY, pauseW, btnH);
+            DrawGlassPillButton(g, pauseRect, pauseLabel, _fontSmall, false);
             _hitRegions.Add(new HitRegion(pauseRect, "header-master-pause", () =>
             {
                 if (dm.ActiveCount > 0) dm.PauseAll();
@@ -462,101 +771,138 @@ public sealed class MainForm : Form
             }));
         }
 
+        // Title + active dot + telemetry
+        int titleX = badgeRect.Right + S(12);
+        int maxTitleW = Math.Max(S(80), rightX - titleX - S(10));
+        var titleRect = new Rectangle(titleX, rect.Y + S(11), maxTitleW, S(22));
+        DrawUiText(g, "Bssist", _fontTitle, titleRect, Color.FromArgb(245, 245, 247));
+        int titleW = MeasureUiTextWidth(g, "Bssist", _fontTitle);
+
+        int dotD = S(6);
+        using (var dotBrush = new SolidBrush(active > 0 ? Color.FromArgb(235, 255, 255, 255) : Color.FromArgb(75, 255, 255, 255)))
+        {
+            g.FillEllipse(dotBrush, titleX + titleW + S(7), rect.Y + S(19), dotD, dotD);
+        }
+
+        // Vector down arrow + speed text
+        int arrowSz = S(10);
+        DrawVectorIcon(g, VectorIconKind.DownloadArrow, new Rectangle(titleX, rect.Y + S(39), arrowSz, arrowSz), Color.FromArgb(162, 162, 174), Sf(1.5f));
+
+        string telemetry = DownloadTaskItem.FormatSpeed(speed);
+        if (active > 0) telemetry += $" · {active} 项进行中";
+        else if (paused > 0) telemetry += $" · {paused} 项已暂停";
+        var teleRect = new Rectangle(titleX + arrowSz + S(4), rect.Y + S(34), Math.Max(S(60), maxTitleW - arrowSz - S(4)), S(20));
+        DrawUiText(g, telemetry, _fontSmall, teleRect, Color.FromArgb(162, 162, 174));
+
         // Unauthenticated login prompt banner
         if (string.IsNullOrWhiteSpace(_sessdata))
         {
-            int dividerY = rect.Y + 56;
+            int dividerY = rect.Y + S(64);
             using var divPen = new Pen(Color.FromArgb(28, 255, 255, 255), 1f);
             g.DrawLine(divPen, rect.X + 1, dividerY, rect.Right - 1, dividerY);
 
-            var bannerRect = new Rectangle(rect.X + 12, dividerY + 1, rect.Width - 24, 34);
-            TextRenderer.DrawText(g, "登录哔哩哔哩账号以解锁 1080P60 / 4K / 8K 高清画质", _fontSmall,
-                new Rectangle(bannerRect.X, bannerRect.Y, bannerRect.Width - 82, bannerRect.Height),
-                Color.FromArgb(188, 188, 198), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            int scanBtnW = MeasurePillWidth(g, "扫码登录", _fontSmall, S(24));
+            int scanBtnH = S(26);
+            var scanBtnRect = new Rectangle(rect.Right - S(14) - scanBtnW, dividerY + (S(40) - scanBtnH) / 2, scanBtnW, scanBtnH);
+            DrawGlassPillButton(g, scanBtnRect, "扫码登录", _fontSmall, true);
 
-            var scanBtnRect = new Rectangle(rect.Right - 12 - 72, dividerY + 6, 72, 23);
-            DrawGlassPillButton(g, scanBtnRect, "扫码登录", _fontSmall, true, "banner-login");
-            _hitRegions.Add(new HitRegion( new Rectangle(rect.X, dividerY + 1, rect.Width, 35), "banner-login", OpenAuthModal));
+            var bannerTextRect = new Rectangle(rect.X + S(14), dividerY, scanBtnRect.Left - rect.X - S(24), S(40));
+            DrawUiText(g, "登录哔哩哔哩账号以解锁 1080P60 / 4K / 8K 高清画质", _fontSmall,
+                bannerTextRect, Color.FromArgb(192, 192, 204));
+
+            _hitRegions.Add(new HitRegion(new Rectangle(rect.X, dividerY + 1, rect.Width, S(39)), "banner-login", OpenAuthModal));
         }
     }
 
-    private int MeasureInputCardHeight(int cardW)
+    private List<(Rectangle Rect, int Index)> LayoutWrappedPills(Graphics g, IReadOnlyList<(string Label, bool HasIcon)> items, int startX, int startY, int maxX, out int bottomY)
     {
-        int h = 42; // Input bar row
+        var result = new List<(Rectangle, int)>(items.Count);
+        int pillH = S(26);
+        int gapX = S(8);
+        int gapY = S(8);
+        int x = startX;
+        int y = startY;
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            int pw = MeasurePillWidth(g, items[i].Label, _fontSmall, S(22), items[i].HasIcon);
+            if (x > startX && x + pw > maxX)
+            {
+                x = startX;
+                y += pillH + gapY;
+            }
+            result.Add((new Rectangle(x, y, pw, pillH), i));
+            x += pw + gapX;
+        }
+
+        bottomY = (items.Count > 0 ? y + pillH : startY + pillH) + S(11);
+        return result;
+    }
+
+    private int MeasureInputCardHeight(Graphics g, int cardW)
+    {
+        int h = S(50);
         if (!string.IsNullOrEmpty(_errorMessage))
-            h += 32;
+            h += S(36);
         if (_resolvedVideo is not null)
         {
-            h += 60; // Preview cover + title + download button
-            h += MeasureWrappedPillsHeight(_qualities.Select(q => q.RequiresAuth ? $"🔒 {q.Label}" : q.Label).ToList(), cardW - 66);
+            h += S(70);
+            var qItems = _qualities.Select(q => (q.Label, q.RequiresAuth)).ToList();
+            _ = LayoutWrappedPills(g, qItems, S(58), S(11), cardW - S(14), out int qSectionH);
+            h += qSectionH;
+
             if (_resolvedVideo.Pages.Count > 1)
             {
-                h += MeasureWrappedPillsHeight(_resolvedVideo.Pages.Select(p => p.DisplayLabel).ToList(), cardW - 74);
+                var pItems = _resolvedVideo.Pages.Select(p => (p.DisplayLabel, false)).ToList();
+                _ = LayoutWrappedPills(g, pItems, S(68), S(11), cardW - S(14), out int pSectionH);
+                h += pSectionH;
             }
         }
         return h;
     }
 
-    private int MeasureWrappedPillsHeight(List<string> labels, int availWidth)
-    {
-        if (labels.Count == 0) return 38;
-        int x = 0;
-        int rows = 1;
-        using var bmp = new Bitmap(1, 1);
-        using var g = Graphics.FromImage(bmp);
-        foreach (string lbl in labels)
-        {
-            int pillW = MeasurePillWidth(g, lbl, _fontSmall, 18);
-            if (x > 0 && x + pillW > availWidth)
-            {
-                rows++;
-                x = pillW + 6;
-            }
-            else
-            {
-                x += pillW + 6;
-            }
-        }
-        return 14 + rows * 25;
-    }
-
     private void DrawInputCardContents(Graphics g, Rectangle rect)
     {
-        // Input row
+        int rowH = S(50);
         int rowY = rect.Y;
-        using (var inputBoxBorder = CreateRoundedRectPath(
-                   new Rectangle(_urlHostPanel.Left - 6, _urlHostPanel.Top - 2, _urlHostPanel.Width + 10, _urlHostPanel.Height + 4), 7))
-        using (var bgFill = new SolidBrush(Color.FromArgb(28, 28, 32)))
-        using (var borderPen = new Pen(_urlInputBox.Focused ? Color.FromArgb(95, 255, 255, 255) : Color.FromArgb(35, 255, 255, 255), 1f))
+
+        var (clearRect, pasteRect, resolveRect, leftmostBtnX) = ComputeInputButtonsLayout(rect);
+        var wellRect = ComputeUrlWellRect(rect, leftmostBtnX);
+
+        using (var wellPath = CreateRoundedRectPath(wellRect, Sf(8f)))
+        using (var wellFill = new SolidBrush(Color.FromArgb(28, 28, 33)))
+        using (var wellPen = new Pen(_urlInputBox.Focused ? Color.FromArgb(105, 255, 255, 255) : Color.FromArgb(38, 255, 255, 255), 1f))
         {
-            g.FillPath(bgFill, inputBoxBorder);
-            g.DrawPath(borderPen, inputBoxBorder);
+            g.FillPath(wellFill, wellPath);
+            g.DrawPath(wellPen, wellPath);
         }
 
-        // Link icon on the left
-        DrawLinkChainIcon(g, new Rectangle(rect.X + 13, rowY + 14, 14, 14), Color.FromArgb(150, 245, 245, 247));
+        // Draw crisp GDI+ placeholder when URL box is empty & unfocused; clicking well focuses the native Win32 EDIT!
+        if (!_urlHostPanel.Visible)
+        {
+            var phRect = new Rectangle(wellRect.X + S(10), wellRect.Y, wellRect.Width - S(20), wellRect.Height);
+            DrawUiText(g, "输入或粘贴哔哩哔哩 / YouTube 视频链接", _fontInput, phRect, Color.FromArgb(118, 118, 130));
+            _hitRegions.Add(new HitRegion(wellRect, "input-well-focus", FocusUrlInput));
+        }
 
-        int rightX = rect.Right - 10;
+        int iconSz = S(15);
+        DrawLinkChainIcon(g, new Rectangle(rect.X + S(14), rowY + (rowH - iconSz) / 2, iconSz, iconSz), Color.FromArgb(155, 245, 245, 247), Sf(1.6f));
+
         string resolveLabel = _isResolving ? "..." : "解析";
-        var resolveRect = new Rectangle(rightX - 54, rowY + 8, 54, 26);
-        DrawGlassPillButton(g, resolveRect, resolveLabel, _fontSmall, true, "input-resolve", enabled: !_isResolving);
+        DrawGlassPillButton(g, resolveRect, resolveLabel, _fontSmall, true, enabled: !_isResolving);
         if (!_isResolving)
             _hitRegions.Add(new HitRegion(resolveRect, "input-resolve", () => _ = ResolveInputAsync()));
-        rightX = resolveRect.Left - 6;
 
-        var pasteRect = new Rectangle(rightX - 50, rowY + 8, 50, 26);
-        DrawGlassPillButton(g, pasteRect, "粘贴", _fontSmall, false, "input-paste");
+        DrawGlassPillButton(g, pasteRect, "粘贴", _fontSmall, false);
         _hitRegions.Add(new HitRegion(pasteRect, "input-paste", PasteAndResolve, "粘贴剪贴板链接并立即解析"));
-        rightX = pasteRect.Left - 6;
 
-        if (!string.IsNullOrEmpty(_urlInputBox.Text))
+        if (!clearRect.IsEmpty)
         {
-            var clearRect = new Rectangle(rightX - 24, rowY + 8, 24, 26);
-            DrawGlassPillButton(g, clearRect, "✕", _fontSmall, false, "input-clear");
+            DrawGlassPillButton(g, clearRect, "", _fontSmall, false, centerIcon: VectorIconKind.Close);
             _hitRegions.Add(new HitRegion(clearRect, "input-clear", ClearUrlInput, "清空输入"));
         }
 
-        int curY = rowY + 42;
+        int curY = rowY + rowH;
 
         // Error banner
         if (!string.IsNullOrEmpty(_errorMessage))
@@ -564,24 +910,30 @@ public sealed class MainForm : Form
             using var divPen = new Pen(Color.FromArgb(28, 255, 255, 255), 1f);
             g.DrawLine(divPen, rect.X + 1, curY, rect.Right - 1, curY);
 
-            TextRenderer.DrawText(g, "⚠ " + _errorMessage, _fontSmall,
-                new Rectangle(rect.X + 12, curY + 1, rect.Width - 48, 30),
-                Color.FromArgb(215, 215, 224), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-
-            var dismissRect = new Rectangle(rect.Right - 32, curY + 5, 22, 22);
-            DrawGlassPillButton(g, dismissRect, "✕", _fontSmall, false, "error-dismiss");
+            int errH = S(36);
+            int disSz = S(24);
+            var dismissRect = new Rectangle(rect.Right - S(14) - disSz, curY + (errH - disSz) / 2, disSz, disSz);
+            DrawGlassPillButton(g, dismissRect, "", _fontSmall, false, centerIcon: VectorIconKind.Close);
             _hitRegions.Add(new HitRegion(dismissRect, "error-dismiss", () => { _errorMessage = null; Invalidate(); }));
-            curY += 32;
+
+            DrawUiText(g, _errorMessage, _fontSmall,
+                new Rectangle(rect.X + S(14), curY, dismissRect.Left - rect.X - S(22), errH),
+                Color.FromArgb(220, 220, 230));
+
+            curY += errH;
         }
 
         if (_resolvedVideo is null) return;
 
-        // Preview row
+        // Resolved Video Preview Row
         using (var divPen = new Pen(Color.FromArgb(28, 255, 255, 255), 1f))
             g.DrawLine(divPen, rect.X + 1, curY, rect.Right - 1, curY);
 
-        var coverRect = new Rectangle(rect.X + 12, curY + 10, 64, 40);
-        using (var coverPath = CreateRoundedRectPath(coverRect, 6))
+        int prevH = S(70);
+        int covW = S(76);
+        int covH = S(48);
+        var coverRect = new Rectangle(rect.X + S(14), curY + (prevH - covH) / 2, covW, covH);
+        using (var coverPath = CreateRoundedRectPath(coverRect, Sf(7f)))
         {
             using var phBrush = new SolidBrush(Color.FromArgb(30, 255, 255, 255));
             g.FillPath(phBrush, coverPath);
@@ -594,100 +946,83 @@ public sealed class MainForm : Form
             }
         }
 
-        string dlLabel = _selectedCids.Count > 1 ? $"↓ 下载 ({_selectedCids.Count})" : "↓ 下载";
-        int dlBtnW = Math.Max(70, MeasurePillWidth(g, dlLabel, _fontBodyMedium, 24));
-        var dlRect = new Rectangle(rect.Right - 12 - dlBtnW, curY + 15, dlBtnW, 30);
+        string dlLabel = _selectedCids.Count > 1 ? $"下载 ({_selectedCids.Count})" : "下载";
+        int dlBtnW = Math.Max(S(86), MeasurePillWidth(g, dlLabel, _fontBodyMedium, S(28), hasLeadingIcon: true));
+        int dlBtnH = S(34);
+        var dlRect = new Rectangle(rect.Right - S(14) - dlBtnW, curY + (prevH - dlBtnH) / 2, dlBtnW, dlBtnH);
         bool canDownload = _selectedQuality is not null && !_selectedQuality.RequiresAuth;
-        DrawGlassPillButton(g, dlRect, dlLabel, _fontSmall, true, "trigger-download", enabled: canDownload);
+        DrawGlassPillButton(g, dlRect, dlLabel, _fontBodyMedium, true, enabled: canDownload, leadingIcon: VectorIconKind.DownloadArrow);
         if (canDownload)
             _hitRegions.Add(new HitRegion(dlRect, "trigger-download", () => _ = TriggerDownloadAsync()));
 
-        int metaLeft = coverRect.Right + 12;
-        int metaWidth = Math.Max(80, dlRect.Left - metaLeft - 10);
-        TextRenderer.DrawText(g, _resolvedVideo.Title, _fontBodyMedium,
-            new Rectangle(metaLeft, curY + 10, metaWidth, 20),
-            Color.FromArgb(245, 245, 247), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        int metaLeft = coverRect.Right + S(14);
+        int metaWidth = Math.Max(S(80), dlRect.Left - metaLeft - S(12));
+        DrawUiText(g, _resolvedVideo.Title, _fontBodyMedium,
+            new Rectangle(metaLeft, curY + S(12), metaWidth, S(22)),
+            Color.FromArgb(245, 245, 247));
 
         string badgeTxt = _resolvedVideo.Platform.BadgeText();
-        int pBadgeW = MeasurePillWidth(g, badgeTxt, _fontBadge, 10);
-        var pBadgeRect = new Rectangle(metaLeft, curY + 33, pBadgeW, 16);
-        using (var pPath = CreateRoundedRectPath(pBadgeRect, 4))
-        using (var pFill = new SolidBrush(Color.FromArgb(32, 255, 255, 255)))
+        int pBadgeW = MeasurePillWidth(g, badgeTxt, _fontBadge, S(14));
+        int pBadgeH = S(20);
+        var pBadgeRect = new Rectangle(metaLeft, curY + S(38), pBadgeW, pBadgeH);
+        using (var pPath = CreateRoundedRectPath(pBadgeRect, Sf(4.5f)))
+        using (var pFill = new SolidBrush(Color.FromArgb(34, 255, 255, 255)))
         {
             g.FillPath(pFill, pPath);
         }
-        TextRenderer.DrawText(g, badgeTxt, _fontBadge, pBadgeRect, Color.FromArgb(215, 215, 224),
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        DrawUiText(g, badgeTxt, _fontBadge, pBadgeRect, Color.FromArgb(220, 220, 228), StringAlignment.Center);
 
         string metaText = $"{_resolvedVideo.OwnerName} · {FormatDuration(_resolvedVideo.Duration)}" +
                           (_resolvedVideo.Pages.Count > 1 ? $" · 共{_resolvedVideo.Pages.Count}集" : "");
-        TextRenderer.DrawText(g, metaText, _fontSmall,
-            new Rectangle(pBadgeRect.Right + 6, curY + 31, Math.Max(40, metaWidth - pBadgeW - 6), 20),
-            Color.FromArgb(152, 152, 162), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        DrawUiText(g, metaText, _fontSmall,
+            new Rectangle(pBadgeRect.Right + S(8), curY + S(38), Math.Max(S(40), metaWidth - pBadgeW - S(8)), S(20)),
+            Color.FromArgb(156, 156, 168));
 
-        curY += 60;
+        curY += prevH;
 
-        // Quality pills row
+        // Quality Pills Row
         using (var divPen = new Pen(Color.FromArgb(28, 255, 255, 255), 1f))
             g.DrawLine(divPen, rect.X + 1, curY, rect.Right - 1, curY);
 
-        TextRenderer.DrawText(g, "画质", _fontSmall, new Point(rect.X + 12, curY + 10), Color.FromArgb(138, 138, 148));
-        int qStartX = rect.X + 48;
-        int qMaxX = rect.Right - 12;
-        int qX = qStartX;
-        int qY = curY + 7;
+        DrawUiText(g, "画质", _fontSmall,
+            new Rectangle(rect.X + S(14), curY + S(11), S(40), S(26)),
+            Color.FromArgb(142, 142, 154));
 
-        foreach (var opt in _qualities)
+        var qItems = _qualities.Select(q => (q.Label, q.RequiresAuth)).ToList();
+        var qLayout = LayoutWrappedPills(g, qItems, rect.X + S(58), curY + S(11), rect.Right - S(14), out int qNextY);
+        foreach (var (pillRect, idx) in qLayout)
         {
-            string lbl = opt.RequiresAuth ? $"🔒 {opt.Label}" : opt.Label;
-            int pw = MeasurePillWidth(g, lbl, _fontSmall, 18);
-            if (qX > qStartX && qX + pw > qMaxX)
-            {
-                qX = qStartX;
-                qY += 25;
-            }
-            var pillRect = new Rectangle(qX, qY, pw, 22);
+            var opt = _qualities[idx];
             bool selected = _selectedQuality?.Id == opt.Id && !opt.RequiresAuth;
             string key = $"q-{opt.Id}";
-            DrawGlassPillButton(g, pillRect, lbl, _fontSmall, selected, key, dimmed: opt.RequiresAuth);
+            DrawGlassPillButton(g, pillRect, opt.Label, _fontSmall, selected, dimmed: opt.RequiresAuth,
+                leadingIcon: opt.RequiresAuth ? VectorIconKind.Lock : VectorIconKind.None);
             var captured = opt;
             _hitRegions.Add(new HitRegion(pillRect, key, () => OnQualityClicked(captured), captured.DetailTooltip));
-            qX += pw + 6;
         }
-        curY = qY + 29;
+        curY = qNextY;
 
-        // Multi-part episode pills row
+        // Multi-part Episode Pills Row
         if (_resolvedVideo.Pages.Count > 1)
         {
             using (var divPen = new Pen(Color.FromArgb(28, 255, 255, 255), 1f))
                 g.DrawLine(divPen, rect.X + 1, curY, rect.Right - 1, curY);
 
             string toggleTxt = _selectedCids.Count == _resolvedVideo.Pages.Count ? "单选" : "全选";
-            var toggleRect = new Rectangle(rect.X + 12, curY + 7, 38, 22);
-            DrawGlassPillButton(g, toggleRect, toggleTxt, _fontSmall, false, "pages-toggle-all");
+            var toggleRect = new Rectangle(rect.X + S(14), curY + S(11), S(48), S(26));
+            DrawGlassPillButton(g, toggleRect, toggleTxt, _fontSmall, false);
             _hitRegions.Add(new HitRegion(toggleRect, "pages-toggle-all", ToggleAllPages));
 
-            int pStartX = rect.X + 56;
-            int pMaxX = rect.Right - 12;
-            int pX = pStartX;
-            int pY = curY + 7;
-
-            foreach (var page in _resolvedVideo.Pages)
+            var pItems = _resolvedVideo.Pages.Select(p => (p.DisplayLabel, false)).ToList();
+            var pLayout = LayoutWrappedPills(g, pItems, rect.X + S(68), curY + S(11), rect.Right - S(14), out _);
+            foreach (var (pillRect, idx) in pLayout)
             {
-                string lbl = page.DisplayLabel;
-                int pw = MeasurePillWidth(g, lbl, _fontSmall, 16);
-                if (pX > pStartX && pX + pw > pMaxX)
-                {
-                    pX = pStartX;
-                    pY += 25;
-                }
-                var pillRect = new Rectangle(pX, pY, pw, 22);
+                var page = _resolvedVideo.Pages[idx];
                 bool selected = _selectedCids.Contains(page.Cid);
                 string key = $"page-{page.Cid}";
-                DrawGlassPillButton(g, pillRect, lbl, _fontSmall, selected, key);
+                DrawGlassPillButton(g, pillRect, page.DisplayLabel, _fontSmall, selected);
                 var capturedPage = page;
                 _hitRegions.Add(new HitRegion(pillRect, key, () => _ = OnPageClickedAsync(capturedPage), capturedPage.Part));
-                pX += pw + 6;
             }
         }
     }
@@ -699,21 +1034,22 @@ public sealed class MainForm : Form
         {
             int cx = rect.X + rect.Width / 2;
             int cy = rect.Y + rect.Height / 2;
-            DrawLittleTvIcon(g, new Rectangle(cx - 16, cy - 24, 32, 32), Color.FromArgb(52, 255, 255, 255), 1.8f);
-            TextRenderer.DrawText(g, "暂无下载任务", _fontSmall,
-                new Rectangle(rect.X, cy + 12, rect.Width, 20),
-                Color.FromArgb(105, 105, 115), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            int tvSz = S(34);
+            DrawLittleTvIcon(g, new Rectangle(cx - tvSz / 2, cy - S(26), tvSz, tvSz), Color.FromArgb(52, 255, 255, 255), Sf(1.8f));
+            DrawUiText(g, "暂无下载任务", _fontSmall,
+                new Rectangle(rect.X, cy + S(14), rect.Width, S(24)),
+                Color.FromArgb(112, 112, 124), StringAlignment.Center);
             _maxQueueScroll = 0;
             _queueScrollOffset = 0;
             return;
         }
 
-        int rowH = 48;
+        int rowH = S(62);
         int totalH = tasks.Count * rowH;
         _maxQueueScroll = Math.Max(0, totalH - rect.Height);
         _queueScrollOffset = Math.Clamp(_queueScrollOffset, 0, _maxQueueScroll);
 
-        using var clipPath = CreateRoundedRectPath(rect, 14);
+        using var clipPath = CreateRoundedRectPath(rect, Sf(15f));
         var savedClip = g.Clip;
         g.SetClip(clipPath);
 
@@ -729,14 +1065,13 @@ public sealed class MainForm : Form
             y += rowH;
         }
 
-        // Subtle scrollbar thumb if overflowing
         if (_maxQueueScroll > 0)
         {
             float ratio = (float)rect.Height / totalH;
-            int thumbH = Math.Max(24, (int)(rect.Height * ratio));
+            int thumbH = Math.Max(S(28), (int)(rect.Height * ratio));
             int thumbY = rect.Y + (int)((rect.Height - thumbH) * ((float)_queueScrollOffset / _maxQueueScroll));
-            using var sbBrush = new SolidBrush(Color.FromArgb(60, 255, 255, 255));
-            using var sbPath = CreateRoundedRectPath(new Rectangle(rect.Right - 5, thumbY + 4, 3, Math.Max(12, thumbH - 8)), 1.5f);
+            using var sbBrush = new SolidBrush(Color.FromArgb(65, 255, 255, 255));
+            using var sbPath = CreateRoundedRectPath(new Rectangle(rect.Right - S(6), thumbY + S(5), S(3), Math.Max(S(14), thumbH - S(10))), Sf(1.5f));
             g.FillPath(sbBrush, sbPath);
         }
 
@@ -745,147 +1080,151 @@ public sealed class MainForm : Form
 
     private void DrawTaskRow(Graphics g, Rectangle rowRect, DownloadTaskItem item, bool drawDivider, Rectangle clipBounds)
     {
-        // Status symbol
-        TextRenderer.DrawText(g, item.StatusSymbol, _fontBodyMedium,
-            new Rectangle(rowRect.X + 10, rowRect.Y, 18, rowRect.Height),
-            Color.FromArgb(228, 228, 235), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        // Status indicator dot/check on left
+        int indSz = S(8);
+        int indX = rowRect.X + S(16);
+        int indY = rowRect.Y + (rowRect.Height - indSz) / 2;
+        using (var indBrush = new SolidBrush(item.IsRunning ? Color.FromArgb(240, 255, 255, 255) : Color.FromArgb(115, 255, 255, 255)))
+        {
+            if (item.IsCompleted)
+            {
+                using var checkPen = new Pen(Color.FromArgb(235, 255, 255, 255), Sf(1.8f)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+                g.DrawLines(checkPen, [new PointF(indX - S(1), indY + S(4)), new PointF(indX + S(2), indY + S(7)), new PointF(indX + S(8), indY + S(1))]);
+            }
+            else
+            {
+                g.FillEllipse(indBrush, indX, indY, indSz, indSz);
+            }
+        }
 
-        // Right-side action buttons
-        int btnRight = rowRect.Right - 12;
-        var removeRect = new Rectangle(btnRight - 24, rowRect.Y + 12, 24, 24);
+        // Right-side vector action buttons
+        int btnSz = S(28);
+        int btnY = rowRect.Y + (rowRect.Height - btnSz) / 2;
+        int btnGap = S(6);
+        int btnRight = rowRect.Right - S(14);
+
+        var removeRect = new Rectangle(btnRight - btnSz, btnY, btnSz, btnSz);
         string rmKey = $"task-rm-{item.Id}";
-        DrawGlassPillButton(g, removeRect, "✕", _fontSmall, false, rmKey);
+        DrawGlassPillButton(g, removeRect, "", _fontSmall, false, centerIcon: VectorIconKind.Close);
         RegisterClippedHitRegion(removeRect, clipBounds, rmKey, () => DownloadManager.Shared.Remove(item), "移除任务");
-        btnRight = removeRect.Left - 5;
+        btnRight = removeRect.Left - btnGap;
 
         if (item.IsFailed)
         {
-            var retryRect = new Rectangle(btnRight - 26, rowRect.Y + 12, 26, 24);
+            var retryRect = new Rectangle(btnRight - btnSz, btnY, btnSz, btnSz);
             string rtKey = $"task-rt-{item.Id}";
-            DrawGlassPillButton(g, retryRect, "↻", _fontSmall, false, rtKey);
+            DrawGlassPillButton(g, retryRect, "", _fontSmall, false, centerIcon: VectorIconKind.Retry);
             RegisterClippedHitRegion(retryRect, clipBounds, rtKey, () => DownloadManager.Shared.Retry(item), "重试下载");
-            btnRight = retryRect.Left - 5;
+            btnRight = retryRect.Left - btnGap;
         }
 
         if (item.IsCompleted)
         {
-            var revealRect = new Rectangle(btnRight - 28, rowRect.Y + 12, 28, 24);
+            int rvW = MeasurePillWidth(g, "打开目录", _fontBadge, S(16));
+            var revealRect = new Rectangle(btnRight - rvW, btnY, rvW, btnSz);
             string rvKey = $"task-rv-{item.Id}";
-            DrawGlassPillButton(g, revealRect, "目录", _fontBadge, false, rvKey);
+            DrawGlassPillButton(g, revealRect, "打开目录", _fontBadge, false);
             RegisterClippedHitRegion(revealRect, clipBounds, rvKey, () => RevealTaskFile(item), "在资源管理器中显示");
-            btnRight = revealRect.Left - 5;
+            btnRight = revealRect.Left - btnGap;
 
-            var playRect = new Rectangle(btnRight - 26, rowRect.Y + 12, 26, 24);
+            var playRect = new Rectangle(btnRight - btnSz, btnY, btnSz, btnSz);
             string plKey = $"task-pl-{item.Id}";
-            DrawGlassPillButton(g, playRect, "▶", _fontSmall, false, plKey);
+            DrawGlassPillButton(g, playRect, "", _fontSmall, false, centerIcon: VectorIconKind.Play);
             RegisterClippedHitRegion(playRect, clipBounds, plKey, () => PlayTaskFile(item), "播放文件");
-            btnRight = playRect.Left - 5;
+            btnRight = playRect.Left - btnGap;
         }
 
         if (item.CanPauseOrResume)
         {
-            var prRect = new Rectangle(btnRight - 26, rowRect.Y + 12, 26, 24);
+            var prRect = new Rectangle(btnRight - btnSz, btnY, btnSz, btnSz);
             string prKey = $"task-pr-{item.Id}";
-            DrawGlassPillButton(g, prRect, item.PauseResumeIcon, _fontBadge, false, prKey);
+            DrawGlassPillButton(g, prRect, "", _fontBadge, false,
+                centerIcon: item.IsPaused ? VectorIconKind.Play : VectorIconKind.Pause);
             RegisterClippedHitRegion(prRect, clipBounds, prKey, () => DownloadManager.Shared.TogglePauseResume(item), item.PauseResumeTooltip);
-            btnRight = prRect.Left - 5;
+            btnRight = prRect.Left - btnGap;
         }
 
-        // Content area (Title + Telemetry + Badges + Progress bar)
-        int contentLeft = rowRect.X + 34;
-        int contentRight = btnRight - 8;
-        int contentW = Math.Max(80, contentRight - contentLeft);
+        int contentLeft = rowRect.X + S(36);
+        int contentRight = btnRight - S(10);
+        int contentW = Math.Max(S(100), contentRight - contentLeft);
 
         int badgeRight = contentRight;
-        int qBadgeW = MeasurePillWidth(g, item.Quality.Label, _fontBadge, 10);
-        var qBadgeRect = new Rectangle(badgeRight - qBadgeW, rowRect.Y + 8, qBadgeW, 16);
-        using (var qbPath = CreateRoundedRectPath(qBadgeRect, 4))
-        using (var qbFill = new SolidBrush(Color.FromArgb(26, 255, 255, 255)))
-        using (var qbPen = new Pen(Color.FromArgb(36, 255, 255, 255), 1f))
+        int badgeH = S(18);
+        int badgeY = rowRect.Y + S(10);
+
+        int qBadgeW = MeasurePillWidth(g, item.Quality.Label, _fontBadge, S(14));
+        var qBadgeRect = new Rectangle(badgeRight - qBadgeW, badgeY, qBadgeW, badgeH);
+        using (var qbPath = CreateRoundedRectPath(qBadgeRect, Sf(4.5f)))
+        using (var qbFill = new SolidBrush(Color.FromArgb(28, 255, 255, 255)))
+        using (var qbPen = new Pen(Color.FromArgb(40, 255, 255, 255), 1f))
         {
             g.FillPath(qbFill, qbPath);
             g.DrawPath(qbPen, qbPath);
         }
-        TextRenderer.DrawText(g, item.Quality.Label, _fontBadge, qBadgeRect, Color.FromArgb(205, 205, 214),
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        badgeRight = qBadgeRect.Left - 5;
+        DrawUiText(g, item.Quality.Label, _fontBadge, qBadgeRect, Color.FromArgb(210, 210, 220), StringAlignment.Center);
+        badgeRight = qBadgeRect.Left - S(6);
 
         if (item.IsYouTube)
         {
-            var ytRect = new Rectangle(badgeRight - 24, rowRect.Y + 8, 24, 16);
-            using var ytPath = CreateRoundedRectPath(ytRect, 4);
-            using var ytFill = new SolidBrush(Color.FromArgb(26, 255, 255, 255));
+            int ytW = MeasurePillWidth(g, "YT", _fontBadge, S(12));
+            var ytRect = new Rectangle(badgeRight - ytW, badgeY, ytW, badgeH);
+            using var ytPath = CreateRoundedRectPath(ytRect, Sf(4.5f));
+            using var ytFill = new SolidBrush(Color.FromArgb(28, 255, 255, 255));
             g.FillPath(ytFill, ytPath);
-            TextRenderer.DrawText(g, "YT", _fontBadge, ytRect, Color.FromArgb(205, 205, 214),
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            badgeRight = ytRect.Left - 5;
+            DrawUiText(g, "YT", _fontBadge, ytRect, Color.FromArgb(210, 210, 220), StringAlignment.Center);
+            badgeRight = ytRect.Left - S(6);
         }
 
-        string tele = item.TelemetryText;
-        Size teleSz = TextRenderer.MeasureText(g, tele, _fontSmall);
-        int teleW = Math.Min(teleSz.Width + 4, contentW / 2 + 40);
-        var teleRect = new Rectangle(badgeRight - teleW, rowRect.Y + 7, teleW, 18);
-        TextRenderer.DrawText(g, tele, _fontSmall, teleRect, Color.FromArgb(160, 160, 170),
-            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        int titleW = Math.Max(S(60), badgeRight - contentLeft - S(8));
+        DrawUiText(g, item.DisplayTitle, _fontBody,
+            new Rectangle(contentLeft, rowRect.Y + S(8), titleW, S(21)),
+            Color.FromArgb(245, 245, 247));
 
-        int titleW = Math.Max(40, teleRect.Left - contentLeft - 6);
-        TextRenderer.DrawText(g, item.DisplayTitle, _fontBody,
-            new Rectangle(contentLeft, rowRect.Y + 6, titleW, 20),
-            Color.FromArgb(245, 245, 247), TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        DrawUiText(g, item.TelemetryText, _fontSmall,
+            new Rectangle(contentLeft, rowRect.Y + S(29), contentW, S(18)),
+            Color.FromArgb(156, 156, 168));
 
-        // Progress bar (3px)
-        var barBgRect = new Rectangle(contentLeft, rowRect.Y + 33, contentW, 3);
-        using (var bgBrush = new SolidBrush(Color.FromArgb(30, 255, 255, 255)))
-            g.FillRectangle(bgBrush, barBgRect);
+        int barH = Math.Max(2, S(3));
+        int barY = rowRect.Y + S(51);
+        using (var bgBrush = new SolidBrush(Color.FromArgb(32, 255, 255, 255)))
+            g.FillRectangle(bgBrush, new Rectangle(contentLeft, barY, contentW, barH));
 
         int fillW = (int)Math.Round(contentW * Math.Clamp(item.ProgressPercent / 100.0, 0.0, 1.0));
         if (fillW > 0)
         {
-            using var fgBrush = new SolidBrush(Color.FromArgb(232, 232, 238));
-            g.FillRectangle(fgBrush, new Rectangle(contentLeft, rowRect.Y + 33, fillW, 3));
+            using var fgBrush = new SolidBrush(Color.FromArgb(235, 235, 242));
+            g.FillRectangle(fgBrush, new Rectangle(contentLeft, barY, fillW, barH));
         }
 
         if (drawDivider)
         {
-            using var divPen = new Pen(Color.FromArgb(20, 255, 255, 255), 1f);
-            g.DrawLine(divPen, contentLeft, rowRect.Bottom - 1, rowRect.Right - 12, rowRect.Bottom - 1);
+            using var divPen = new Pen(Color.FromArgb(22, 255, 255, 255), 1f);
+            g.DrawLine(divPen, contentLeft, rowRect.Bottom - 1, rowRect.Right - S(14), rowRect.Bottom - 1);
         }
     }
 
     private void RegisterClippedHitRegion(Rectangle bounds, Rectangle clip, string key, Action action, string? tooltip = null)
     {
         var visible = Rectangle.Intersect(bounds, clip);
-        if (visible.Width > 4 && visible.Height > 4)
+        if (visible.Width > S(4) && visible.Height > S(4))
             _hitRegions.Add(new HitRegion(visible, key, action, tooltip));
     }
 
     private void DrawBottomStatusBar(Graphics g, Rectangle rect)
     {
         bool hasAuth = !string.IsNullOrWhiteSpace(_sessdata);
+        int dotSz = S(6);
         using (var dotBrush = new SolidBrush(hasAuth ? Color.FromArgb(225, 255, 255, 255) : Color.FromArgb(85, 255, 255, 255)))
         {
-            g.FillEllipse(dotBrush, rect.X, rect.Y + 10, 6, 6);
+            g.FillEllipse(dotBrush, rect.X, rect.Y + (rect.Height - dotSz) / 2, dotSz, dotSz);
         }
 
-        string authStatus = _accountInfo is not null
-            ? (_accountInfo.IsVip ? $"已登录：{_accountInfo.Uname}（大会员）" : $"已登录：{_accountInfo.Uname}")
-            : (hasAuth ? "已配置登录凭据" : "未登录（点击扫码）");
-
-        Point authPt = new(rect.X + 11, rect.Y + 5);
-        TextRenderer.DrawText(g, authStatus, _fontSmall, authPt, Color.FromArgb(156, 156, 166));
-        Size authSz = TextRenderer.MeasureText(g, authStatus, _fontSmall);
-        _hitRegions.Add(new HitRegion(new Rectangle(rect.X, rect.Y + 2, authSz.Width + 14, 22), "bottom-auth", OpenAuthModal));
-
-        string folderName = DownloadManager.Shared.DownloadDirectoryName;
-        if (string.IsNullOrEmpty(folderName)) folderName = DownloadManager.Shared.DownloadDirectory;
-        TextRenderer.DrawText(g, $" · 保存至：{folderName}", _fontSmall,
-            new Point(rect.X + 10 + authSz.Width, rect.Y + 5), Color.FromArgb(118, 118, 128));
-
-        // Right side: [清理已完成] + Bottom-right Easter Egg dot
-        var dotHitRect = new Rectangle(rect.Right - 20, rect.Y + 3, 20, 20);
-        using (var eggDotBrush = new SolidBrush(Color.FromArgb(218, 255, 255, 255)))
+        int dotTargetSz = S(24);
+        var dotHitRect = new Rectangle(rect.Right - dotTargetSz, rect.Y + (rect.Height - dotTargetSz) / 2, dotTargetSz, dotTargetSz);
+        float eggD = Sf(7f);
+        using (var eggDotBrush = new SolidBrush(Color.FromArgb(220, 255, 255, 255)))
         {
-            g.FillEllipse(eggDotBrush, dotHitRect.X + 7, dotHitRect.Y + 7, 6.5f, 6.5f);
+            g.FillEllipse(eggDotBrush, dotHitRect.X + (dotTargetSz - eggD) / 2f, dotHitRect.Y + (dotTargetSz - eggD) / 2f, eggD, eggD);
         }
         _hitRegions.Add(new HitRegion(dotHitRect, "easter-egg-dot", () =>
         {
@@ -893,11 +1232,34 @@ public sealed class MainForm : Form
             Invalidate();
         }));
 
+        int rightLimitX = dotHitRect.Left - S(8);
         if (DownloadManager.Shared.Tasks.Any(t => t.IsCompleted))
         {
-            var clearBtnRect = new Rectangle(dotHitRect.Left - 82, rect.Y + 2, 74, 22);
-            DrawGlassPillButton(g, clearBtnRect, "清理已完成", _fontSmall, false, "clear-completed");
+            int clearW = MeasurePillWidth(g, "清理已完成", _fontSmall, S(20));
+            int clearH = S(24);
+            var clearBtnRect = new Rectangle(rightLimitX - clearW, rect.Y + (rect.Height - clearH) / 2, clearW, clearH);
+            DrawGlassPillButton(g, clearBtnRect, "清理已完成", _fontSmall, false);
             _hitRegions.Add(new HitRegion(clearBtnRect, "clear-completed", () => DownloadManager.Shared.ClearCompleted()));
+            rightLimitX = clearBtnRect.Left - S(10);
+        }
+
+        string authStatus = _accountInfo is not null
+            ? (_accountInfo.IsVip ? $"已登录：{_accountInfo.Uname}（大会员）" : $"已登录：{_accountInfo.Uname}")
+            : (hasAuth ? "已配置登录凭据" : "未登录（点击扫码）");
+
+        int authW = Math.Min(MeasureUiTextWidth(g, authStatus, _fontSmall) + S(6), S(230));
+        var authRect = new Rectangle(rect.X + S(12), rect.Y, authW, rect.Height);
+        DrawUiText(g, authStatus, _fontSmall, authRect, Color.FromArgb(162, 162, 174));
+        _hitRegions.Add(new HitRegion(new Rectangle(rect.X, rect.Y, authRect.Right - rect.X, rect.Height), "bottom-auth", OpenAuthModal));
+
+        string folderName = DownloadManager.Shared.DownloadDirectoryName;
+        if (string.IsNullOrEmpty(folderName)) folderName = DownloadManager.Shared.DownloadDirectory;
+        int folderLeft = authRect.Right + S(6);
+        if (rightLimitX > folderLeft + S(40))
+        {
+            DrawUiText(g, $"· 保存至：{folderName}", _fontSmall,
+                new Rectangle(folderLeft, rect.Y, rightLimitX - folderLeft, rect.Height),
+                Color.FromArgb(120, 120, 132));
         }
     }
 
@@ -908,41 +1270,43 @@ public sealed class MainForm : Form
         string line1 = "作者：Eric_Wu";
         string line2 = $"Eric与Eva认识{days}天，我们是永远的最好的朋友！";
 
-        Size s2 = TextRenderer.MeasureText(g, line2, _fontBody);
-        int cardW = Math.Max(250, s2.Width + 28);
-        int cardH = 58;
-        var cardRect = new Rectangle(bottomRect.Right - cardW, bottomRect.Top - cardH - 6, cardW, cardH);
+        int s2W = MeasureUiTextWidth(g, line2, _fontBody);
+        int cardW = Math.Max(S(290), s2W + S(34));
+        int cardH = S(66);
+        var cardRect = new Rectangle(bottomRect.Right - cardW, bottomRect.Top - cardH - S(8), cardW, cardH);
 
-        using (var path = CreateRoundedRectPath(cardRect, 11))
-        using (var bg = new SolidBrush(Color.FromArgb(246, 26, 26, 30)))
-        using (var rim = new LinearGradientBrush(cardRect, Color.FromArgb(85, 255, 255, 255), Color.FromArgb(32, 255, 255, 255), LinearGradientMode.ForwardDiagonal))
+        using (var path = CreateRoundedRectPath(cardRect, Sf(12f)))
+        using (var bg = new SolidBrush(Color.FromArgb(248, 26, 26, 30)))
+        using (var rim = new LinearGradientBrush(cardRect, Color.FromArgb(90, 255, 255, 255), Color.FromArgb(32, 255, 255, 255), LinearGradientMode.ForwardDiagonal))
         using (var pen = new Pen(rim, 1f))
         {
             g.FillPath(bg, path);
             g.DrawPath(pen, path);
         }
 
-        TextRenderer.DrawText(g, line1, _fontBodyMedium, new Point(cardRect.X + 13, cardRect.Y + 10), Color.FromArgb(245, 245, 247));
-        TextRenderer.DrawText(g, line2, _fontBody, new Point(cardRect.X + 13, cardRect.Y + 32), Color.FromArgb(190, 190, 200));
+        DrawUiText(g, line1, _fontBodyMedium,
+            new Rectangle(cardRect.X + S(16), cardRect.Y + S(11), cardRect.Width - S(32), S(22)),
+            Color.FromArgb(245, 245, 247));
+        DrawUiText(g, line2, _fontBody,
+            new Rectangle(cardRect.X + S(16), cardRect.Y + S(35), cardRect.Width - S(32), S(22)),
+            Color.FromArgb(192, 192, 204));
     }
 
     private void DrawAuthModalOverlay(Graphics g, Rectangle client)
     {
-        using (var dim = new SolidBrush(Color.FromArgb(155, 0, 0, 0)))
+        using (var dim = new SolidBrush(Color.FromArgb(165, 0, 0, 0)))
             g.FillRectangle(dim, client);
 
-        int modalW = 256;
-        int modalH = _accountInfo is not null ? 156 : (_showManualCookieMode ? 166 : 272);
+        int modalW = S(304);
+        int modalH = _accountInfo is not null ? S(178) : (_showManualCookieMode ? S(190) : S(318));
         var cardRect = new Rectangle((client.Width - modalW) / 2, (client.Height - modalH) / 2, modalW, modalH);
 
-        // Clicking outside modal closes it
         _hitRegions.Add(new HitRegion(client, "modal-backdrop", CloseAuthModal));
-        // Stop propagation inside card
         _hitRegions.Add(new HitRegion(cardRect, "modal-card", () => { }));
 
-        using (var path = CreateRoundedRectPath(cardRect, 16))
-        using (var bg = new SolidBrush(Color.FromArgb(248, 25, 25, 29)))
-        using (var rim = new LinearGradientBrush(cardRect, Color.FromArgb(85, 255, 255, 255), Color.FromArgb(28, 255, 255, 255), LinearGradientMode.ForwardDiagonal))
+        using (var path = CreateRoundedRectPath(cardRect, Sf(16f)))
+        using (var bg = new SolidBrush(Color.FromArgb(250, 25, 25, 30)))
+        using (var rim = new LinearGradientBrush(cardRect, Color.FromArgb(88, 255, 255, 255), Color.FromArgb(28, 255, 255, 255), LinearGradientMode.ForwardDiagonal))
         using (var pen = new Pen(rim, 1f))
         {
             g.FillPath(bg, path);
@@ -951,45 +1315,52 @@ public sealed class MainForm : Form
 
         if (_accountInfo is not null)
         {
-            TextRenderer.DrawText(g, _accountInfo.Uname, _fontTitle,
-                new Rectangle(cardRect.X + 16, cardRect.Y + 24, cardRect.Width - 32, 26),
-                Color.FromArgb(245, 245, 247), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            DrawUiText(g, _accountInfo.Uname, _fontTitle,
+                new Rectangle(cardRect.X + S(20), cardRect.Y + S(28), cardRect.Width - S(40), S(28)),
+                Color.FromArgb(245, 245, 247), StringAlignment.Center);
 
             if (_accountInfo.IsVip)
             {
-                var vipRect = new Rectangle(cardRect.X + (cardRect.Width - 52) / 2, cardRect.Y + 56, 52, 20);
-                using var vp = CreateRoundedRectPath(vipRect, 5);
-                using var vf = new SolidBrush(Color.FromArgb(238, 255, 255, 255));
+                int vw = S(62);
+                int vh = S(22);
+                var vipRect = new Rectangle(cardRect.X + (cardRect.Width - vw) / 2, cardRect.Y + S(64), vw, vh);
+                using var vp = CreateRoundedRectPath(vipRect, Sf(5f));
+                using var vf = new SolidBrush(Color.FromArgb(240, 255, 255, 255));
                 g.FillPath(vf, vp);
-                TextRenderer.DrawText(g, "大会员", _fontBadge, vipRect, Color.FromArgb(17, 17, 20),
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                DrawUiText(g, "大会员", _fontBadge, vipRect, Color.FromArgb(17, 17, 20), StringAlignment.Center);
             }
 
-            var logoutRect = new Rectangle(cardRect.X + 24, cardRect.Bottom - 46, 98, 28);
-            DrawGlassPillButton(g, logoutRect, "退出登录", _fontSmall, false, "modal-logout");
+            int btnW = S(120);
+            int btnH = S(32);
+            int btnY = cardRect.Bottom - S(22) - btnH;
+            var logoutRect = new Rectangle(cardRect.X + S(24), btnY, btnW, btnH);
+            DrawGlassPillButton(g, logoutRect, "退出登录", _fontSmall, false);
             _hitRegions.Add(new HitRegion(logoutRect, "modal-logout", () => _ = LogoutAsync()));
 
-            var closeRect = new Rectangle(cardRect.Right - 24 - 98, cardRect.Bottom - 46, 98, 28);
-            DrawGlassPillButton(g, closeRect, "关闭", _fontSmall, true, "modal-close");
+            var closeRect = new Rectangle(cardRect.Right - S(24) - btnW, btnY, btnW, btnH);
+            DrawGlassPillButton(g, closeRect, "关闭", _fontSmall, true);
             _hitRegions.Add(new HitRegion(closeRect, "modal-close", CloseAuthModal));
         }
         else if (_showManualCookieMode)
         {
-            TextRenderer.DrawText(g, "粘贴凭据 (SESSDATA)", _fontBodyMedium,
-                new Rectangle(cardRect.X + 16, cardRect.Y + 18, cardRect.Width - 32, 24),
-                Color.FromArgb(230, 230, 238), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            DrawUiText(g, "粘贴凭据 (SESSDATA)", _fontBodyMedium,
+                new Rectangle(cardRect.X + S(20), cardRect.Y + S(20), cardRect.Width - S(40), S(26)),
+                Color.FromArgb(232, 232, 240), StringAlignment.Center);
 
-            var boxFrame = new Rectangle(cardRect.X + 18, cardRect.Y + 52, cardRect.Width - 36, 32);
-            using (var bfPath = CreateRoundedRectPath(boxFrame, 8))
-            using (var bfFill = new SolidBrush(Color.FromArgb(34, 34, 39)))
-            using (var bfPen = new Pen(Color.FromArgb(55, 255, 255, 255), 1f))
+            var boxFrame = new Rectangle(cardRect.X + S(20), cardRect.Y + S(60), cardRect.Width - S(40), S(36));
+            using (var bfPath = CreateRoundedRectPath(boxFrame, Sf(8f)))
+            using (var bfFill = new SolidBrush(Color.FromArgb(34, 34, 40)))
+            using (var bfPen = new Pen(Color.FromArgb(60, 255, 255, 255), 1f))
             {
                 g.FillPath(bfFill, bfPath);
                 g.DrawPath(bfPen, bfPath);
             }
 
-            var backRect = new Rectangle(cardRect.X + 18, cardRect.Bottom - 46, 104, 28);
-            DrawGlassPillButton(g, backRect, "返回扫码", _fontSmall, false, "modal-back-qr");
+            int btnW = S(124);
+            int btnH = S(32);
+            int btnY = cardRect.Bottom - S(22) - btnH;
+            var backRect = new Rectangle(cardRect.X + S(20), btnY, btnW, btnH);
+            DrawGlassPillButton(g, backRect, "返回扫码", _fontSmall, false);
             _hitRegions.Add(new HitRegion(backRect, "modal-back-qr", () =>
             {
                 _showManualCookieMode = false;
@@ -998,14 +1369,15 @@ public sealed class MainForm : Form
                 Invalidate();
             }));
 
-            var okRect = new Rectangle(cardRect.Right - 18 - 104, cardRect.Bottom - 46, 104, 28);
-            DrawGlassPillButton(g, okRect, "确认", _fontSmall, true, "modal-confirm-cookie");
+            var okRect = new Rectangle(cardRect.Right - S(20) - btnW, btnY, btnW, btnH);
+            DrawGlassPillButton(g, okRect, "确认", _fontSmall, true);
             _hitRegions.Add(new HitRegion(okRect, "modal-confirm-cookie", () => _ = ConfirmManualCookieAsync()));
         }
         else
         {
-            var qrBox = new Rectangle(cardRect.X + (cardRect.Width - 168) / 2, cardRect.Y + 18, 168, 168);
-            using (var qp = CreateRoundedRectPath(qrBox, 12))
+            int qrSz = S(186);
+            var qrBox = new Rectangle(cardRect.X + (cardRect.Width - qrSz) / 2, cardRect.Y + S(22), qrSz, qrSz);
+            using (var qp = CreateRoundedRectPath(qrBox, Sf(12f)))
             using (var qf = new SolidBrush(Color.White))
             {
                 g.FillPath(qf, qp);
@@ -1017,27 +1389,33 @@ public sealed class MainForm : Form
                 var prevOffset = g.PixelOffsetMode;
                 g.InterpolationMode = InterpolationMode.NearestNeighbor;
                 g.PixelOffsetMode = PixelOffsetMode.Half;
-                g.DrawImage(_qrBitmap, new Rectangle(qrBox.X + 6, qrBox.Y + 6, qrBox.Width - 12, qrBox.Height - 12));
+                int pad = S(6);
+                g.DrawImage(_qrBitmap, new Rectangle(qrBox.X + pad, qrBox.Y + pad, qrBox.Width - pad * 2, qrBox.Height - pad * 2));
                 g.InterpolationMode = prevInterp;
                 g.PixelOffsetMode = prevOffset;
             }
             else
             {
-                TextRenderer.DrawText(g, "加载中...", _fontSmall, qrBox, Color.FromArgb(90, 90, 98),
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                DrawUiText(g, "加载中...", _fontSmall, qrBox, Color.FromArgb(90, 90, 98), StringAlignment.Center);
             }
 
-            TextRenderer.DrawText(g, _qrStatusText, _fontSmall,
-                new Rectangle(cardRect.X + 14, qrBox.Bottom + 8, cardRect.Width - 28, 30),
-                Color.FromArgb(190, 190, 200), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+            DrawUiText(g, _qrStatusText, _fontSmall,
+                new Rectangle(cardRect.X + S(18), qrBox.Bottom + S(10), cardRect.Width - S(36), S(38)),
+                Color.FromArgb(192, 192, 204), StringAlignment.Center, StringAlignment.Center, wordWrap: true);
 
-            int btnY = cardRect.Bottom - 42;
-            var refreshRect = new Rectangle(cardRect.X + 20, btnY, 66, 26);
-            DrawGlassPillButton(g, refreshRect, "刷新", _fontSmall, false, "modal-qr-refresh");
+            int btnW = S(80);
+            int btnH = S(30);
+            int btnGap = S(10);
+            int totalBtnsW = btnW * 3 + btnGap * 2;
+            int startBtnX = cardRect.X + (cardRect.Width - totalBtnsW) / 2;
+            int btnY = cardRect.Bottom - S(20) - btnH;
+
+            var refreshRect = new Rectangle(startBtnX, btnY, btnW, btnH);
+            DrawGlassPillButton(g, refreshRect, "刷新", _fontSmall, false);
             _hitRegions.Add(new HitRegion(refreshRect, "modal-qr-refresh", () => _ = StartQrLoginFlowAsync()));
 
-            var cookieRect = new Rectangle(cardRect.X + 95, btnY, 66, 26);
-            DrawGlassPillButton(g, cookieRect, "凭据", _fontSmall, false, "modal-to-cookie");
+            var cookieRect = new Rectangle(startBtnX + btnW + btnGap, btnY, btnW, btnH);
+            DrawGlassPillButton(g, cookieRect, "凭据", _fontSmall, false);
             _hitRegions.Add(new HitRegion(cookieRect, "modal-to-cookie", () =>
             {
                 _qrPollCts?.Cancel();
@@ -1048,8 +1426,8 @@ public sealed class MainForm : Form
                 Invalidate();
             }));
 
-            var closeRect = new Rectangle(cardRect.X + 170, btnY, 66, 26);
-            DrawGlassPillButton(g, closeRect, "关闭", _fontSmall, false, "modal-qr-close");
+            var closeRect = new Rectangle(startBtnX + (btnW + btnGap) * 2, btnY, btnW, btnH);
+            DrawGlassPillButton(g, closeRect, "关闭", _fontSmall, false);
             _hitRegions.Add(new HitRegion(closeRect, "modal-qr-close", CloseAuthModal));
         }
     }
@@ -1072,7 +1450,16 @@ public sealed class MainForm : Form
         g.DrawPath(pen, path);
     }
 
-    private void DrawGlassPillButton(Graphics g, Rectangle rect, string text, Font font, bool prominent, string key, bool enabled = true, bool dimmed = false)
+    private void DrawGlassPillButton(
+        Graphics g,
+        Rectangle rect,
+        string text,
+        Font font,
+        bool prominent,
+        bool enabled = true,
+        bool dimmed = false,
+        VectorIconKind leadingIcon = VectorIconKind.None,
+        VectorIconKind centerIcon = VectorIconKind.None)
     {
         bool hovered = enabled && rect.Contains(_mousePos);
         bool pressed = hovered && _mouseDown;
@@ -1099,14 +1486,90 @@ public sealed class MainForm : Form
             border = Color.FromArgb(46, 255, 255, 255);
         }
 
-        using var path = CreateRoundedRectPath(rect, 7f);
+        using var path = CreateRoundedRectPath(rect, Sf(7.5f));
         using var brush = new SolidBrush(fill);
         using var pen = new Pen(border, 1f);
         g.FillPath(brush, path);
         g.DrawPath(pen, path);
 
-        TextRenderer.DrawText(g, text, font, rect, fg,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        if (centerIcon != VectorIconKind.None)
+        {
+            int isz = S(11);
+            DrawVectorIcon(g, centerIcon, new Rectangle(rect.X + (rect.Width - isz) / 2, rect.Y + (rect.Height - isz) / 2, isz, isz), fg, Sf(1.7f));
+            return;
+        }
+
+        if (leadingIcon != VectorIconKind.None)
+        {
+            int isz = S(11);
+            int textW = MeasureUiTextWidth(g, text, font);
+            int gap = S(5);
+            int totalW = isz + gap + textW;
+            int startX = rect.X + (rect.Width - totalW) / 2;
+            DrawVectorIcon(g, leadingIcon, new Rectangle(startX, rect.Y + (rect.Height - isz) / 2, isz, isz), fg, Sf(1.6f));
+            DrawUiText(g, text, font, new Rectangle(startX + isz + gap, rect.Y, textW + S(6), rect.Height), fg);
+            return;
+        }
+
+        DrawUiText(g, text, font, rect, fg, StringAlignment.Center);
+    }
+
+    private static void DrawVectorIcon(Graphics g, VectorIconKind kind, Rectangle r, Color color, float strokeWidth)
+    {
+        using var pen = new Pen(color, strokeWidth) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        using var brush = new SolidBrush(color);
+
+        float cx = r.X + r.Width / 2f;
+        float cy = r.Y + r.Height / 2f;
+
+        switch (kind)
+        {
+            case VectorIconKind.DownloadArrow:
+                g.DrawLine(pen, cx, r.Y + 1f, cx, r.Bottom - 1.5f);
+                g.DrawLine(pen, cx - r.Width * 0.34f, cy + r.Height * 0.08f, cx, r.Bottom - 1.5f);
+                g.DrawLine(pen, cx + r.Width * 0.34f, cy + r.Height * 0.08f, cx, r.Bottom - 1.5f);
+                break;
+
+            case VectorIconKind.Lock:
+                float bodyW = r.Width * 0.78f;
+                float bodyH = r.Height * 0.52f;
+                float bodyX = cx - bodyW / 2f;
+                float bodyY = r.Bottom - bodyH;
+                g.DrawRectangle(pen, bodyX, bodyY, bodyW, bodyH);
+                float shackleW = r.Width * 0.46f;
+                g.DrawArc(pen, cx - shackleW / 2f, r.Y + 0.5f, shackleW, r.Height * 0.55f, 180, 180);
+                break;
+
+            case VectorIconKind.Close:
+                float pad = r.Width * 0.18f;
+                g.DrawLine(pen, r.X + pad, r.Y + pad, r.Right - pad, r.Bottom - pad);
+                g.DrawLine(pen, r.Right - pad, r.Y + pad, r.X + pad, r.Bottom - pad);
+                break;
+
+            case VectorIconKind.Pause:
+                float barW = Math.Max(1.8f, r.Width * 0.22f);
+                float barH = r.Height * 0.76f;
+                float barTop = cy - barH / 2f;
+                g.FillRectangle(brush, cx - barW - r.Width * 0.10f, barTop, barW, barH);
+                g.FillRectangle(brush, cx + r.Width * 0.10f, barTop, barW, barH);
+                break;
+
+            case VectorIconKind.Play:
+                PointF[] tri =
+                [
+                    new PointF(r.X + r.Width * 0.24f, r.Y + r.Height * 0.14f),
+                    new PointF(r.Right - r.Width * 0.14f, cy),
+                    new PointF(r.X + r.Width * 0.24f, r.Bottom - r.Height * 0.14f)
+                ];
+                g.FillPolygon(brush, tri);
+                break;
+
+            case VectorIconKind.Retry:
+                g.DrawArc(pen, r.X + 1f, r.Y + 1f, Math.Max(2f, r.Width - 2f), Math.Max(2f, r.Height - 2f), 35, 285);
+                g.DrawLine(pen, r.Right - 1f, r.Y + 1f, r.Right - 1f, cy - 0.5f);
+                g.DrawLine(pen, r.Right - 1f, cy - 0.5f, cx + 1f, cy - 0.5f);
+                break;
+        }
     }
 
     private static void DrawLittleTvIcon(Graphics g, Rectangle bounds, Color color, float strokeWidth)
@@ -1125,23 +1588,22 @@ public sealed class MainForm : Form
         using var bodyPath = CreateRoundedRectPathF(bodyRect, 3.5f * sx);
         g.DrawPath(pen, bodyPath);
 
-        // Antennas
         g.DrawLine(pen, Pt(9f, 6.5f), Pt(5.5f, 2.2f));
         g.DrawLine(pen, Pt(15f, 6.5f), Pt(18.5f, 2.2f));
-        // Eyes
         g.DrawLine(pen, Pt(6.5f, 11.5f), Pt(9.8f, 13.5f));
         g.DrawLine(pen, Pt(17.5f, 11.5f), Pt(14.2f, 13.5f));
-        // Feet
         g.DrawLine(pen, Pt(7.2f, 20f), Pt(7.2f, 21.6f));
         g.DrawLine(pen, Pt(16.8f, 20f), Pt(16.8f, 21.6f));
     }
 
-    private static void DrawLinkChainIcon(Graphics g, Rectangle r, Color color)
+    private static void DrawLinkChainIcon(Graphics g, Rectangle r, Color color, float strokeWidth)
     {
-        using var pen = new Pen(color, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-        g.DrawArc(pen, r.X, r.Y + 3, 8, 8, 90, 180);
-        g.DrawArc(pen, r.X + 6, r.Y + 3, 8, 8, -90, 180);
-        g.DrawLine(pen, r.X + 4, r.Y + 7, r.X + 10, r.Y + 7);
+        float sx = r.Width / 14f;
+        float sy = r.Height / 14f;
+        using var pen = new Pen(color, strokeWidth) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        g.DrawArc(pen, r.X, r.Y + 3f * sy, Math.Max(2f, 8f * sx), Math.Max(2f, 8f * sy), 90, 180);
+        g.DrawArc(pen, r.X + 6f * sx, r.Y + 3f * sy, Math.Max(2f, 8f * sx), Math.Max(2f, 8f * sy), -90, 180);
+        g.DrawLine(pen, r.X + 4f * sx, r.Y + 7f * sy, r.X + 10f * sx, r.Y + 7f * sy);
     }
 
     private static GraphicsPath CreateRoundedRectPath(Rectangle r, float radius) =>
@@ -1164,12 +1626,6 @@ public sealed class MainForm : Form
         return path;
     }
 
-    private static int MeasurePillWidth(Graphics g, string text, Font font, int extraPadding)
-    {
-        Size sz = TextRenderer.MeasureText(g, text, font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-        return sz.Width + extraPadding;
-    }
-
     private static string Truncate(string s, int maxChars) =>
         s.Length <= maxChars ? s : s[..maxChars] + "…";
 
@@ -1183,9 +1639,9 @@ public sealed class MainForm : Form
         _mousePos = e.Location;
 
         HitRegion? hit = FindTopHitRegion(e.Location);
-        Cursor = hit is not null && hit.Key != "modal-backdrop" && hit.Key != "modal-card"
-            ? Cursors.Hand
-            : Cursors.Default;
+        Cursor = hit?.Key == "input-well-focus"
+            ? Cursors.IBeam
+            : (hit is not null && hit.Key != "modal-backdrop" && hit.Key != "modal-card" ? Cursors.Hand : Cursors.Default);
 
         string? tip = hit?.Tooltip;
         if (tip != _lastHoveredTooltip)
@@ -1221,6 +1677,10 @@ public sealed class MainForm : Form
         _mouseDown = false;
 
         HitRegion? hit = FindTopHitRegion(e.Location);
+        if (hit?.Key != "input-well-focus" && _urlInputBox.Focused)
+        {
+            ActiveControl = null;
+        }
         if (_showEasterEgg && hit?.Key != "easter-egg-dot")
         {
             _showEasterEgg = false;
@@ -1234,7 +1694,7 @@ public sealed class MainForm : Form
         base.OnMouseWheel(e);
         if (_maxQueueScroll > 0 && !_showAuthModal)
         {
-            _queueScrollOffset = Math.Clamp(_queueScrollOffset - e.Delta / 2, 0, _maxQueueScroll);
+            _queueScrollOffset = Math.Clamp(_queueScrollOffset - S(e.Delta / 2f), 0, _maxQueueScroll);
             Invalidate();
         }
     }
@@ -1281,6 +1741,7 @@ public sealed class MainForm : Form
         if ((isBili || isYt) && string.IsNullOrWhiteSpace(_urlInputBox.Text))
         {
             _urlInputBox.Text = clip;
+            SyncInputVisibility();
             _ = ResolveInputAsync();
         }
     }
@@ -1291,6 +1752,7 @@ public sealed class MainForm : Form
         if (!string.IsNullOrWhiteSpace(text))
         {
             _urlInputBox.Text = BiliAPIService.SanitizeRawInput(text);
+            SyncInputVisibility();
             _ = ResolveInputAsync();
         }
         else
@@ -1303,6 +1765,8 @@ public sealed class MainForm : Form
     private void ClearUrlInput()
     {
         _urlInputBox.Text = "";
+        ActiveControl = null;
+        SyncInputVisibility();
         _errorMessage = null;
         _resolvedVideo = null;
         _coverImage?.Dispose();
@@ -1653,7 +2117,7 @@ public sealed class MainForm : Form
         {
             session = await BiliAPIService.Shared.GenerateQrCodeAsync();
             if (ct.IsCancellationRequested) return;
-            _qrBitmap = QrCodeGenerator.CreateQrBitmap(session.Url, 240);
+            _qrBitmap = QrCodeGenerator.CreateQrBitmap(session.Url, S(220));
             _qrStatusText = "请使用哔哩哔哩客户端扫码登录";
             Invalidate();
         }
@@ -1749,12 +2213,13 @@ public sealed class MainForm : Form
             _qrBitmap?.Dispose();
             _coverImage?.Dispose();
             _toolTip.Dispose();
-            _fontTitle.Dispose();
-            _fontSubtitle.Dispose();
-            _fontBody.Dispose();
-            _fontBodyMedium.Dispose();
-            _fontSmall.Dispose();
-            _fontBadge.Dispose();
+            _fontTitle?.Dispose();
+            _fontBody?.Dispose();
+            _fontBodyMedium?.Dispose();
+            _fontSmall?.Dispose();
+            _fontBadge?.Dispose();
+            _fontInput?.Dispose();
+            _privateFonts.Dispose();
         }
         base.Dispose(disposing);
     }

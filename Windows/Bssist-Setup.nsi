@@ -6,7 +6,7 @@ SetCompressorDictSize 32
 !include "MUI2.nsh"
 
 !define APP_NAME "Bssist"
-!define APP_VERSION "1.3.0"
+!define APP_VERSION "1.3.1"
 !define APP_PUBLISHER "Eric_Wu"
 !define APP_EXE "Bssist.exe"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
@@ -18,7 +18,7 @@ InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
 RequestExecutionLevel user
 BrandingText "${APP_NAME} ${APP_VERSION} · 作者：${APP_PUBLISHER}"
 
-VIProductVersion "1.3.0.0"
+VIProductVersion "1.3.1.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 原生安装程序"

@@ -10,13 +10,19 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        Application.SetHighDpiMode(HighDpiMode.SystemAware);
+        try
+        {
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        }
+        catch
+        {
+            Application.SetHighDpiMode(HighDpiMode.SystemAware);
+        }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
         Application.ThreadException += (_, e) =>
         {
-            // Prevent any unexpected UI exception from crashing the process
             System.Diagnostics.Debug.WriteLine(e.Exception);
         };
         AppDomain.CurrentDomain.UnhandledException += (_, _) => { };
