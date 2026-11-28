@@ -94,6 +94,14 @@ final class BiliAPIService {
 
     // MARK: - Input & Cookie Sanitization
 
+    static func intVal(_ any: Any?, default def: Int = 0) -> Int {
+        if let i = any as? Int { return i }
+        if let n = any as? NSNumber { return n.intValue }
+        if let d = any as? Double { return Int(d) }
+        if let s = any as? String, let i = Int(s) { return i }
+        return def
+    }
+
     static func sanitizeRawInput(_ rawInput: String) -> String {
         let invisibleScalars: Set<UInt32> = [
             0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
@@ -366,28 +374,32 @@ final class BiliAPIService {
         }
 
         let bvid = dataObj["bvid"] as? String ?? ""
-        let aid = dataObj["aid"] as? Int ?? 0
+        let aid = Self.intVal(dataObj["aid"])
         let title = dataObj["title"] as? String ?? bvid
         let pic = (dataObj["pic"] as? String)?.replacingOccurrences(of: "http://", with: "https://")
         let coverURL = pic.flatMap(URL.init(string:))
-        let duration = dataObj["duration"] as? Int ?? 0
+        let duration = Self.intVal(dataObj["duration"])
         let ownerObj = dataObj["owner"] as? [String: Any]
         let ownerName = ownerObj?["name"] as? String ?? ""
 
         var pages: [BiliPage] = []
         if let pagesArr = dataObj["pages"] as? [[String: Any]] {
             for item in pagesArr {
-                if let cid = item["cid"] as? Int {
-                    let page = item["page"] as? Int ?? 1
+                let cid = Self.intVal(item["cid"])
+                if cid > 0 {
+                    let page = Self.intVal(item["page"], default: 1)
                     let part = item["part"] as? String ?? "第\(page)集"
-                    let dur = item["duration"] as? Int ?? duration
+                    let dur = Self.intVal(item["duration"], default: duration)
                     pages.append(BiliPage(cid: cid, page: page, part: part, duration: dur, epId: nil, bvid: bvid))
                 }
             }
         }
 
-        if pages.isEmpty, let cid = dataObj["cid"] as? Int {
-            pages.append(BiliPage(cid: cid, page: 1, part: title, duration: duration, epId: nil, bvid: bvid))
+        if pages.isEmpty {
+            let cid = Self.intVal(dataObj["cid"])
+            if cid > 0 {
+                pages.append(BiliPage(cid: cid, page: 1, part: title, duration: duration, epId: nil, bvid: bvid))
+            }
         }
 
         let defaultIndex = max(0, min(pages.count - 1, pageNumber - 1))
@@ -428,14 +440,16 @@ final class BiliAPIService {
 
         if let eps = resObj["episodes"] as? [[String: Any]] {
             for (idx, ep) in eps.enumerated() {
-                guard let cid = ep["cid"] as? Int else { continue }
-                let epId = ep["id"] as? Int
+                let cid = Self.intVal(ep["cid"])
+                guard cid > 0 else { continue }
+                let epIdVal = Self.intVal(ep["id"])
+                let epId: Int? = epIdVal > 0 ? epIdVal : nil
                 let epBvid = ep["bvid"] as? String ?? ""
-                let epAid = ep["aid"] as? Int ?? 0
+                let epAid = Self.intVal(ep["aid"])
                 let epTitle = ep["title"] as? String ?? "\(idx + 1)"
                 let longTitle = ep["long_title"] as? String ?? ""
                 let part = longTitle.isEmpty ? epTitle : "\(epTitle) \(longTitle)"
-                let durRaw = ep["duration"] as? Int ?? 0
+                let durRaw = Self.intVal(ep["duration"])
                 let durSec = durRaw > 10000 ? durRaw / 1000 : durRaw
 
                 if idx == 0 {

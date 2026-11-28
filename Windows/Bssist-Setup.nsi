@@ -6,7 +6,7 @@ SetCompressorDictSize 32
 !include "MUI2.nsh"
 
 !define APP_NAME "Bssist"
-!define APP_VERSION "1.2.1"
+!define APP_VERSION "1.3.0"
 !define APP_PUBLISHER "Eric_Wu"
 !define APP_EXE "Bssist.exe"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
@@ -18,7 +18,7 @@ InstallDirRegKey HKCU "${UNINSTALL_REG_KEY}" "InstallLocation"
 RequestExecutionLevel user
 BrandingText "${APP_NAME} ${APP_VERSION} · 作者：${APP_PUBLISHER}"
 
-VIProductVersion "1.2.1.0"
+VIProductVersion "1.3.0.0"
 VIAddVersionKey /LANG=2052 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=2052 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=2052 "FileDescription" "${APP_NAME} 原生安装程序"
@@ -31,7 +31,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (C) ${APP_PUBLISHER}"
 !define MUI_UNICON "AppIcon.ico"
 
 !define MUI_WELCOMEPAGE_TITLE "欢迎使用 ${APP_NAME} 安装向导"
-!define MUI_WELCOMEPAGE_TEXT "本向导将在您的系统中安装 ${APP_NAME} ${APP_VERSION}（哔哩哔哩 & YouTube 8K 高清视频下载器）。$\r$\n$\r$\n• 支持哔哩哔哩与 YouTube 最高 8K / 4K / 杜比视界下载$\r$\n• 内置高速多线程分片与无损 MP4 混流引擎$\r$\n• 原生兼容 Windows 10/11 与 macOS CrossOver 容器$\r$\n$\r$\n作者：${APP_PUBLISHER}$\r$\n单击 [下一步(N)] 继续。"
+!define MUI_WELCOMEPAGE_TEXT "本向导将在您的系统中安装 ${APP_NAME} ${APP_VERSION}（哔哩哔哩 & YouTube 8K 高清视频下载器）。$\r$\n$\r$\n• 支持哔哩哔哩与 YouTube 最高 8K / 4K / 杜比视界下载$\r$\n• 纯原生 Win32 控件与 GDI+ Liquid Glass 界面，零闪退稳定运行$\r$\n• 完美兼容 Windows 10/11 与 macOS CrossOver 容器$\r$\n$\r$\n作者：${APP_PUBLISHER}$\r$\n单击 [下一步(N)] 继续。"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
@@ -49,10 +49,13 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "Copyright (C) ${APP_PUBLISHER}"
 
 Section "${APP_NAME} 主程序 (必选)" SecCore
   SectionIn RO
-  SetOutPath "$INSTDIR"
 
-  ; Pre-configure WPF Software Rendering for Wine / CrossOver compatibility
-  WriteRegDWORD HKCU "Software\Microsoft\Avalon.Graphics" "DisableHWAcceleration" 1
+  ; Terminate any running Bssist instance before overwriting files
+  nsExec::ExecToLog 'taskkill /F /IM ${APP_EXE}'
+
+  SetOutPath "$INSTDIR"
+  RMDir /r "$INSTDIR"
+  SetOutPath "$INSTDIR"
 
   ; Extract all application & runtime files
   File /r "publish\win-x64-dir\*.*"
@@ -88,6 +91,7 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
+  nsExec::ExecToLog 'taskkill /F /IM ${APP_EXE}'
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"

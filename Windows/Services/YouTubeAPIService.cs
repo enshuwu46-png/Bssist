@@ -147,9 +147,9 @@ public sealed class YouTubeAPIService
         else if (secondary is { } s && s.TryGetProperty("videoDetails", out var sd)) details = sd;
         if (details is not { } det) return null;
 
-        string title = det.TryGetProperty("title", out var tProp) ? (tProp.GetString() ?? videoId) : videoId;
-        string author = det.TryGetProperty("author", out var aProp) ? (aProp.GetString() ?? "YouTube") : "YouTube";
-        int lengthSeconds = det.TryGetProperty("lengthSeconds", out var lProp) && int.TryParse(lProp.GetString(), out int ls) ? ls : 0;
+        string title = det.GetStringSafe("title") ?? videoId;
+        string author = det.GetStringSafe("author") ?? "YouTube";
+        int lengthSeconds = det.GetInt32Safe("lengthSeconds", 0);
         string coverUrl = $"https://i.ytimg.com/vi/{videoId}/hqdefault.jpg";
 
         var rawFormats = new List<(JsonElement Fmt, string UserAgent)>();
@@ -165,15 +165,15 @@ public sealed class YouTubeAPIService
 
         foreach (var (fmt, ua) in rawFormats)
         {
-            if (!fmt.TryGetProperty("url", out var uProp) || uProp.GetString() is not { } streamUrl || string.IsNullOrEmpty(streamUrl))
+            if (fmt.GetStringSafe("url") is not { } streamUrl || string.IsNullOrEmpty(streamUrl))
                 continue;
-            if (!fmt.TryGetProperty("mimeType", out var mProp) || mProp.GetString() is not { } mimeType)
+            if (fmt.GetStringSafe("mimeType") is not { } mimeType || string.IsNullOrEmpty(mimeType))
                 continue;
 
-            int itag = fmt.TryGetProperty("itag", out var iProp) ? iProp.GetInt32() : 0;
-            int bitrate = fmt.TryGetProperty("bitrate", out var bProp) ? bProp.GetInt32()
-                : (fmt.TryGetProperty("averageBitrate", out var abProp) ? abProp.GetInt32() : 0);
-            long? contentLength = fmt.TryGetProperty("contentLength", out var clProp) && long.TryParse(clProp.GetString(), out long cl) ? cl : null;
+            int itag = fmt.GetInt32Safe("itag", 0);
+            long bitrate = fmt.GetInt64Safe("bitrate", 0);
+            if (bitrate <= 0) bitrate = fmt.GetInt64Safe("averageBitrate", 0);
+            long? contentLength = fmt.GetInt64Safe("contentLength", -1) is > 0 and var cl ? cl : null;
             bool isMp4 = mimeType.Contains("mp4", StringComparison.OrdinalIgnoreCase);
 
             if (mimeType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
@@ -186,7 +186,7 @@ public sealed class YouTubeAPIService
                         streamUrl,
                         [],
                         mimeType,
-                        bitrate + (isMp4 ? 1_000_000 : 0),
+                        bitrate + (isMp4 ? 1_000_000L : 0L),
                         codecid,
                         contentLength,
                         ua,
@@ -196,9 +196,9 @@ public sealed class YouTubeAPIService
             }
             else if (mimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase))
             {
-                int height = fmt.TryGetProperty("height", out var hProp) ? hProp.GetInt32() : 0;
-                int fps = fmt.TryGetProperty("fps", out var fProp) ? fProp.GetInt32() : 30;
-                string qLabelRaw = fmt.TryGetProperty("qualityLabel", out var qlProp) ? (qlProp.GetString() ?? "") : "";
+                int height = fmt.GetInt32Safe("height", 0);
+                int fps = fmt.GetInt32Safe("fps", 30);
+                string qLabelRaw = fmt.GetStringSafe("qualityLabel") ?? "";
                 bool isHdr = qLabelRaw.Contains("HDR", StringComparison.OrdinalIgnoreCase);
 
                 bool isProgressive = mimeType.Contains("mp4a", StringComparison.OrdinalIgnoreCase);

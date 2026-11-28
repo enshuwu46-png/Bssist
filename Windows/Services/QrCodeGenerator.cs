@@ -1,23 +1,21 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Text;
-using System.Windows;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
 
 namespace Bssist.Services;
 
 /// <summary>
 /// Self-contained ISO/IEC 18004 QR Code generator (ECC Level L, Versions 1..15, optimal 8-mask selection)
-/// producing a crisp WPF WriteableBitmap.
+/// producing a crisp GDI+ Bitmap compatible with WinForms and CrossOver/Wine.
 /// </summary>
 public static class QrCodeGenerator
 {
-    // ISO/IEC 18004 Table 9 for ECC Level L (Versions 1..15)
-    // (TotalDataBytes, EccPerBlock, NumBlocks, AlignmentPatternCenters)
     private static readonly (int TotalDataBytes, int EccPerBlock, int NumBlocks, int[] AlignCenters)[] VersionTable =
     [
-        (0, 0, 0, []), // dummy 0
+        (0, 0, 0, []),
         (19, 7, 1, []),
         (34, 10, 1, [6, 18]),
         (55, 15, 1, [6, 22]),
@@ -35,16 +33,15 @@ public static class QrCodeGenerator
         (523, 22, 6, [6, 26, 48, 70])
     ];
 
-    public static BitmapSource CreateQrBitmap(string text, int pixelSize = 240)
+    public static Bitmap CreateQrBitmap(string text, int pixelSize = 240)
     {
         bool[,] modules = EncodeMatrix(text);
         int n = modules.GetLength(0);
-        int quiet = 4; // ISO/IEC 18004 mandatory 4-module quiet zone
+        int quiet = 4;
         int totalModules = n + quiet * 2;
         int scale = Math.Max(4, pixelSize / totalModules);
         int imgSize = totalModules * scale;
 
-        var bmp = new WriteableBitmap(imgSize, imgSize, 96, 96, PixelFormats.Bgra32, null);
         int[] pixels = new int[imgSize * imgSize];
         Array.Fill(pixels, unchecked((int)0xFFFFFFFF));
 
@@ -66,8 +63,16 @@ public static class QrCodeGenerator
             }
         }
 
-        bmp.WritePixels(new Int32Rect(0, 0, imgSize, imgSize), pixels, imgSize * 4, 0);
-        bmp.Freeze();
+        var bmp = new Bitmap(imgSize, imgSize, PixelFormat.Format32bppArgb);
+        var bmpData = bmp.LockBits(new Rectangle(0, 0, imgSize, imgSize), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            Marshal.Copy(pixels, 0, bmpData.Scan0, pixels.Length);
+        }
+        finally
+        {
+            bmp.UnlockBits(bmpData);
+        }
         return bmp;
     }
 
@@ -77,7 +82,7 @@ public static class QrCodeGenerator
         int version = 1;
         while (version < VersionTable.Length)
         {
-            int overheadBytes = version <= 9 ? 2 : 3; // 4-bit mode + 8/16-bit length + 4-bit terminator
+            int overheadBytes = version <= 9 ? 2 : 3;
             int cap = VersionTable[version].TotalDataBytes - overheadBytes;
             if (payload.Length <= cap) break;
             version++;
@@ -93,7 +98,6 @@ public static class QrCodeGenerator
         var spec = VersionTable[version];
         var bits = new List<bool>(spec.TotalDataBytes * 8);
 
-        // Mode indicator: Byte mode = 0100
         AppendBits(bits, 0b0100, 4);
         int countBits = version <= 9 ? 8 : 16;
         AppendBits(bits, data.Length, countBits);
@@ -118,7 +122,6 @@ public static class QrCodeGenerator
             dataBytes[i] = padBytes[p];
         }
 
-        // Split into Reed-Solomon blocks & interleave
         int numBlocks = spec.NumBlocks;
         int shortBlockLen = spec.TotalDataBytes / numBlocks;
         int numLongBlocks = spec.TotalDataBytes % numBlocks;
@@ -162,8 +165,6 @@ public static class QrCodeGenerator
         DrawFunctionPatterns(baseModules, isFunction, version, size, spec.AlignCenters);
         DrawCodewords(baseModules, isFunction, interleaved, size);
 
-        // Evaluate all 8 ISO/IEC 18004 masks and pick the lowest penalty
-        int bestMask = 0;
         int bestPenalty = int.MaxValue;
         bool[,] bestModules = baseModules;
 
@@ -176,30 +177,25 @@ public static class QrCodeGenerator
             if (penalty < bestPenalty)
             {
                 bestPenalty = penalty;
-                bestMask = mask;
                 bestModules = candidate;
             }
         }
 
-        _ = bestMask;
         return bestModules;
     }
 
     private static void DrawFunctionPatterns(bool[,] modules, bool[,] isFunction, int version, int size, int[] align)
     {
-        // Timing patterns (row 6 and col 6)
         for (int i = 0; i < size; i++)
         {
             SetFunctionModule(modules, isFunction, 6, i, i % 2 == 0);
             SetFunctionModule(modules, isFunction, i, 6, i % 2 == 0);
         }
 
-        // Three 7x7 finder patterns + 1-module white separator
         DrawFinderPattern(modules, isFunction, 3, 3, size);
         DrawFinderPattern(modules, isFunction, 3, size - 4, size);
         DrawFinderPattern(modules, isFunction, size - 4, 3, size);
 
-        // Alignment patterns (5x5)
         int n = align.Length;
         for (int i = 0; i < n; i++)
         {
@@ -211,10 +207,8 @@ public static class QrCodeGenerator
             }
         }
 
-        // Reserve format information areas (exact coordinates matching DrawFormatBits)
         DrawFormatBits(modules, isFunction, size, mask: 0);
 
-        // Version information (Versions 7..40)
         if (version >= 7)
         {
             int rem = version;
@@ -259,37 +253,26 @@ public static class QrCodeGenerator
         }
     }
 
-    /// <summary>
-    /// Draws both copies of the 15-bit format information + fixed dark module using strict (row, col) coordinates.
-    /// Verified against ISO/IEC 18004 Figure 25.
-    /// </summary>
     private static void DrawFormatBits(bool[,] modules, bool[,] isFunction, int size, int mask)
     {
-        int data = (0b01 << 3) | mask; // ECC Level L = 01
+        int data = (0b01 << 3) | mask;
         int rem = data;
         for (int i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
         int bits = ((data << 10) | rem) ^ 0x5412;
 
-        // Copy 1 (around top-left finder):
-        // Col 8 top-to-bottom gets bits 0..7 (skipping row 6 timing pattern)
         for (int i = 0; i <= 5; i++)
             SetFunctionModule(modules, isFunction, i, 8, GetBit(bits, i));
         SetFunctionModule(modules, isFunction, 7, 8, GetBit(bits, 6));
         SetFunctionModule(modules, isFunction, 8, 8, GetBit(bits, 7));
-        // Row 8 right-to-left gets bits 8..14 (skipping col 6 timing pattern)
         SetFunctionModule(modules, isFunction, 8, 7, GetBit(bits, 8));
         for (int i = 9; i < 15; i++)
             SetFunctionModule(modules, isFunction, 8, 14 - i, GetBit(bits, i));
 
-        // Copy 2:
-        // Top-right horizontal strip (row 8, right-to-left) gets bits 0..7
         for (int i = 0; i < 8; i++)
             SetFunctionModule(modules, isFunction, 8, size - 1 - i, GetBit(bits, i));
-        // Bottom-left vertical strip (col 8, top-to-bottom) gets bits 8..14
         for (int i = 8; i < 15; i++)
             SetFunctionModule(modules, isFunction, size - 15 + i, 8, GetBit(bits, i));
 
-        // Fixed dark module at (row = size - 8, col = 8)
         SetFunctionModule(modules, isFunction, size - 8, 8, true);
     }
 
@@ -343,8 +326,6 @@ public static class QrCodeGenerator
     private static int ComputePenaltyScore(bool[,] modules, int size)
     {
         int score = 0;
-
-        // N1: adjacent same-color modules in rows and columns
         for (int r = 0; r < size; r++)
         {
             int runLen = 1;
@@ -373,8 +354,6 @@ public static class QrCodeGenerator
                 else runLen = 1;
             }
         }
-
-        // N2: 2x2 same-color blocks
         for (int r = 0; r < size - 1; r++)
         {
             for (int c = 0; c < size - 1; c++)
@@ -384,24 +363,13 @@ public static class QrCodeGenerator
                     score += 3;
             }
         }
-
-        // N3: finder-like 1:1:3:1:1 patterns
         for (int r = 0; r < size; r++)
-        {
             for (int c = 0; c <= size - 11; c++)
-            {
                 if (IsFinderLikeRow(modules, r, c)) score += 40;
-            }
-        }
         for (int c = 0; c < size; c++)
-        {
             for (int r = 0; r <= size - 11; r++)
-            {
                 if (IsFinderLikeCol(modules, r, c)) score += 40;
-            }
-        }
 
-        // N4: dark/light module balance
         int dark = 0;
         for (int r = 0; r < size; r++)
             for (int c = 0; c < size; c++)
@@ -409,7 +377,6 @@ public static class QrCodeGenerator
         int total = size * size;
         int k = Math.Abs(dark * 20 - total * 10) / total;
         score += k * 10;
-
         return score;
     }
 

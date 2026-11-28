@@ -11,7 +11,6 @@ using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Windows;
 using Bssist.Models;
 
 namespace Bssist.Services;
@@ -240,7 +239,7 @@ public sealed class DownloadManager : INotifyPropertyChanged
                 if (!ct.IsCancellationRequested)
                 {
                     TryDeleteDirectory(item.TempDirectoryPath);
-                    await Application.Current.Dispatcher.InvokeAsync(() =>
+                    WineCompat.PostToUi(() =>
                     {
                         item.OutputFilePath = output;
                         item.SpeedBps = 0;
@@ -258,7 +257,7 @@ public sealed class DownloadManager : INotifyPropertyChanged
             {
                 if (!ct.IsCancellationRequested)
                 {
-                    await Application.Current.Dispatcher.InvokeAsync(() =>
+                    WineCompat.PostToUi(() =>
                     {
                         item.SpeedBps = 0;
                         item.ErrorMessage = ex.Message;
@@ -281,7 +280,7 @@ public sealed class DownloadManager : INotifyPropertyChanged
         string bvid = item.Bvid;
         var checkpoints = item.Checkpoints;
 
-        await Application.Current.Dispatcher.InvokeAsync(() =>
+        WineCompat.PostToUi(() =>
         {
             if (item.State == TaskStateKind.Queued)
                 item.State = TaskStateKind.Downloading;
@@ -338,7 +337,7 @@ public sealed class DownloadManager : INotifyPropertyChanged
                 DownloadParallelAsync("audio", audioUrls, bvid, audioStream.CustomUserAgent, audioStream.CustomReferer, audioBytes, tempAudioPath, checkpoints, tracker, ct)
             );
 
-            await Application.Current.Dispatcher.InvokeAsync(() =>
+            WineCompat.PostToUi(() =>
             {
                 item.State = TaskStateKind.Muxing;
                 NotifyAggregateChanged();
@@ -361,7 +360,7 @@ public sealed class DownloadManager : INotifyPropertyChanged
     {
         return new TransferProgressTracker(totalSize, (progress, speed, comp, tot) =>
         {
-            _ = Application.Current.Dispatcher.InvokeAsync(() =>
+            WineCompat.PostToUi(() =>
             {
                 if (item.IsPaused) return;
                 item.UpdateProgress(progress, speed, comp, tot);

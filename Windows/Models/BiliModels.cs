@@ -19,7 +19,7 @@ public static class VideoPlatformExtensions
     public static string BadgeText(this VideoPlatform p) => p == VideoPlatform.YouTube ? "YouTube" : "哔哩哔哩";
 }
 
-public sealed record BiliPage(int Cid, int Page, string Part, int Duration, long? EpId = null, string? Bvid = null)
+public sealed record BiliPage(long Cid, int Page, string Part, int Duration, long? EpId = null, string? Bvid = null)
 {
     public string DisplayLabel => $"第{Page}集";
 }
@@ -41,7 +41,7 @@ public sealed record BiliDashStream(
     string BaseUrl,
     List<string> BackupUrls,
     string Codecs,
-    int Bandwidth,
+    long Bandwidth,
     int Codecid,
     long? ContentLength = null,
     string? CustomUserAgent = null,
@@ -66,7 +66,7 @@ public sealed record BiliQualityOption(
             if (RequiresAuth) return $"{Label} · 点击扫码登录解锁";
             if (IsAudioOnly && AudioStream is not null)
             {
-                int kbps = Math.Max(64, AudioStream.Bandwidth / 1000);
+                long kbps = Math.Max(64, AudioStream.Bandwidth / 1000);
                 return $"{Label} · 约 {kbps} kbps";
             }
             if (VideoStream is not null)
@@ -123,7 +123,7 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
 {
     public Guid Id { get; } = Guid.NewGuid();
     public string Bvid { get; }
-    public int Cid { get; }
+    public long Cid { get; }
     public string Title { get; }
     public string? PageTitle { get; }
     public string? CoverUrl { get; }
@@ -144,7 +144,7 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
 
     public DownloadTaskItem(
         string bvid,
-        int cid,
+        long cid,
         string title,
         string? pageTitle,
         string? coverUrl,

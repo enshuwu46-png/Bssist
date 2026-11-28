@@ -225,7 +225,7 @@ public sealed class BiliAPIService
 
         for (int hop = 0; hop < 5; hop++)
         {
-            if (ExtractBvid(current) is not null || ExtractBangumiId(current) is not null)
+            if (ExtractBvid(current) is not null || ExtractBangumiId(current) is not null || ExtractAid(current) is not null)
                 return current;
 
             try
@@ -240,6 +240,10 @@ public sealed class BiliAPIService
                     current = nextUri.ToString();
                     continue;
                 }
+
+                string html = await resp.Content.ReadAsStringAsync();
+                if (ExtractBvid(html) is { } htmlBv)
+                    return $"https://www.bilibili.com/video/{htmlBv}";
                 break;
             }
             catch
@@ -334,23 +338,23 @@ public sealed class BiliAPIService
         using var doc = await SendBiliJsonAsync(url, "https://www.bilibili.com/", sessdata);
         var root = doc.RootElement;
 
-        int code = root.TryGetProperty("code", out var cProp) ? cProp.GetInt32() : -1;
-        if (code != 0 || !root.TryGetProperty("data", out var dataObj))
+        int code = root.GetInt32Safe("code", -1);
+        if (code != 0 || !root.TryGetProperty("data", out var dataObj) || dataObj.ValueKind != JsonValueKind.Object)
         {
-            string msg = root.TryGetProperty("message", out var mProp) ? (mProp.GetString() ?? "未找到该视频") : "未找到该视频";
+            string msg = root.GetStringSafe("message") ?? "未找到该视频";
             throw new InvalidOperationException(msg);
         }
 
-        string bvid = dataObj.TryGetProperty("bvid", out var bvProp) ? (bvProp.GetString() ?? "") : "";
-        long aid = dataObj.TryGetProperty("aid", out var aidProp) ? aidProp.GetInt64() : 0;
-        string title = dataObj.TryGetProperty("title", out var tProp) ? (tProp.GetString() ?? bvid) : bvid;
-        string? pic = dataObj.TryGetProperty("pic", out var picProp) ? picProp.GetString()?.Replace("http://", "https://") : null;
-        int duration = dataObj.TryGetProperty("duration", out var durProp) ? durProp.GetInt32() : 0;
+        string bvid = dataObj.GetStringSafe("bvid") ?? "";
+        long aid = dataObj.GetInt64Safe("aid", 0);
+        string title = dataObj.GetStringSafe("title") ?? bvid;
+        string? pic = dataObj.GetStringSafe("pic")?.Replace("http://", "https://");
+        int duration = dataObj.GetInt32Safe("duration", 0);
 
         string ownerName = "";
-        if (dataObj.TryGetProperty("owner", out var ownerObj) && ownerObj.TryGetProperty("name", out var nameProp))
+        if (dataObj.TryGetProperty("owner", out var ownerObj) && ownerObj.ValueKind == JsonValueKind.Object)
         {
-            ownerName = nameProp.GetString() ?? "";
+            ownerName = ownerObj.GetStringSafe("name") ?? "";
         }
 
         var pages = new List<BiliPage>();
@@ -358,21 +362,28 @@ public sealed class BiliAPIService
         {
             foreach (var item in pagesArr.EnumerateArray())
             {
-                if (item.TryGetProperty("cid", out var cidProp))
+                long cid = item.GetInt64Safe("cid", 0);
+                if (cid > 0)
                 {
-                    int cid = cidProp.GetInt32();
-                    int page = item.TryGetProperty("page", out var pgProp) ? pgProp.GetInt32() : 1;
-                    string part = item.TryGetProperty("part", out var ptProp) ? (ptProp.GetString() ?? $"第{page}集") : $"第{page}集";
-                    int pDur = item.TryGetProperty("duration", out var dProp) ? dProp.GetInt32() : duration;
+                    int page = item.GetInt32Safe("page", 1);
+                    string part = item.GetStringSafe("part") ?? $"第{page}集";
+                    int pDur = item.GetInt32Safe("duration", duration);
                     pages.Add(new BiliPage(cid, page, part, pDur, null, bvid));
                 }
             }
         }
 
-        if (pages.Count == 0 && dataObj.TryGetProperty("cid", out var singleCid))
+        if (pages.Count == 0)
         {
-            pages.Add(new BiliPage(singleCid.GetInt32(), 1, title, duration, null, bvid));
+            long singleCid = dataObj.GetInt64Safe("cid", 0);
+            if (singleCid > 0)
+            {
+                pages.Add(new BiliPage(singleCid, 1, title, duration, null, bvid));
+            }
         }
+
+        if (pages.Count == 0)
+            throw new InvalidOperationException("该视频未包含可解析的分集 (cid)");
 
         int defaultIdx = Math.Clamp(pageNumber - 1, 0, Math.Max(0, pages.Count - 1));
         return new BiliVideoInfo(bvid, aid, title, pic, ownerName, duration, pages, defaultIdx, VideoPlatform.Bilibili);
@@ -385,15 +396,15 @@ public sealed class BiliAPIService
         using var doc = await SendBiliJsonAsync(url, $"https://www.bilibili.com/bangumi/play/{kind}{id}", sessdata);
         var root = doc.RootElement;
 
-        int code = root.TryGetProperty("code", out var cProp) ? cProp.GetInt32() : -1;
-        if (code != 0 || !root.TryGetProperty("result", out var resObj))
+        int code = root.GetInt32Safe("code", -1);
+        if (code != 0 || !root.TryGetProperty("result", out var resObj) || resObj.ValueKind != JsonValueKind.Object)
         {
-            string msg = root.TryGetProperty("message", out var mProp) ? (mProp.GetString() ?? "未找到该番剧") : "未找到该番剧";
+            string msg = root.GetStringSafe("message") ?? "未找到该番剧";
             throw new InvalidOperationException(msg);
         }
 
-        string title = resObj.TryGetProperty("title", out var tProp) ? (tProp.GetString() ?? $"{kind}{id}") : $"{kind}{id}";
-        string? cover = resObj.TryGetProperty("cover", out var covProp) ? covProp.GetString()?.Replace("http://", "https://") : null;
+        string title = resObj.GetStringSafe("title") ?? $"{kind}{id}";
+        string? cover = resObj.GetStringSafe("cover")?.Replace("http://", "https://");
 
         var pages = new List<BiliPage>();
         int defaultIdx = 0;
@@ -405,15 +416,15 @@ public sealed class BiliAPIService
             int idx = 0;
             foreach (var ep in epsArr.EnumerateArray())
             {
-                if (!ep.TryGetProperty("cid", out var cidProp)) continue;
-                int cid = cidProp.GetInt32();
-                long epId = ep.TryGetProperty("id", out var epIdProp) ? epIdProp.GetInt64() : 0;
-                string epBvid = ep.TryGetProperty("bvid", out var bvProp) ? (bvProp.GetString() ?? "") : "";
-                long epAid = ep.TryGetProperty("aid", out var aidProp) ? aidProp.GetInt64() : 0;
-                string epTitle = ep.TryGetProperty("title", out var etProp) ? (etProp.GetString() ?? $"{idx + 1}") : $"{idx + 1}";
-                string longTitle = ep.TryGetProperty("long_title", out var ltProp) ? (ltProp.GetString() ?? "") : "";
+                long cid = ep.GetInt64Safe("cid", 0);
+                if (cid <= 0) continue;
+                long epId = ep.GetInt64Safe("id", 0);
+                string epBvid = ep.GetStringSafe("bvid") ?? "";
+                long epAid = ep.GetInt64Safe("aid", 0);
+                string epTitle = ep.GetStringSafe("title") ?? $"{idx + 1}";
+                string longTitle = ep.GetStringSafe("long_title") ?? "";
                 string displayPart = string.IsNullOrEmpty(longTitle) ? epTitle : $"{epTitle} {longTitle}";
-                int durMs = ep.TryGetProperty("duration", out var dProp) ? dProp.GetInt32() : 0;
+                int durMs = ep.GetInt32Safe("duration", 0);
                 int durSec = durMs > 10000 ? durMs / 1000 : durMs;
 
                 if (idx == 0)
@@ -440,7 +451,7 @@ public sealed class BiliAPIService
         return new BiliVideoInfo(primaryBvid, primaryAid, title, cover, "哔哩哔哩番剧", totalDur, pages, defaultIdx, VideoPlatform.Bilibili);
     }
 
-    public async Task<List<BiliQualityOption>> FetchQualityOptionsAsync(string bvid, int cid, string? sessdata, long? epId = null)
+    public async Task<List<BiliQualityOption>> FetchQualityOptionsAsync(string bvid, long cid, string? sessdata, long? epId = null)
     {
         string cookieHeader = await BuildCookieHeaderAsync(sessdata);
         bool isGuest = string.IsNullOrWhiteSpace(sessdata);
@@ -452,8 +463,8 @@ public sealed class BiliAPIService
             {
                 using var pgcDoc = await SendBiliJsonAsync(pgcUrl, $"https://www.bilibili.com/bangumi/play/ep{epId.Value}", sessdata);
                 var pgcRoot = pgcDoc.RootElement;
-                if (pgcRoot.TryGetProperty("code", out var pc) && pc.GetInt32() == 0 &&
-                    pgcRoot.TryGetProperty("result", out var pgcResult))
+                if (pgcRoot.GetInt32Safe("code", -1) == 0 &&
+                    pgcRoot.TryGetProperty("result", out var pgcResult) && pgcResult.ValueKind == JsonValueKind.Object)
                 {
                     var pgcOpts = ParsePlayUrlData(pgcResult, isGuest);
                     if (pgcOpts.Count > 0) return pgcOpts;
@@ -492,10 +503,10 @@ public sealed class BiliAPIService
         using var doc = await SendBiliJsonAsync(url, $"https://www.bilibili.com/video/{bvid}", sessdata);
         var root = doc.RootElement;
 
-        int code = root.TryGetProperty("code", out var cProp) ? cProp.GetInt32() : -1;
-        if (code != 0 || !root.TryGetProperty("data", out var dataObj))
+        int code = root.GetInt32Safe("code", -1);
+        if (code != 0 || !root.TryGetProperty("data", out var dataObj) || dataObj.ValueKind != JsonValueKind.Object)
         {
-            string msg = root.TryGetProperty("message", out var mProp) ? (mProp.GetString() ?? "无法获取视频流") : "无法获取视频流";
+            string msg = root.GetStringSafe("message") ?? "无法获取视频流";
             throw new InvalidOperationException(msg);
         }
 
@@ -513,11 +524,8 @@ public sealed class BiliAPIService
         {
             foreach (var fmt in sfArr.EnumerateArray())
             {
-                if (fmt.TryGetProperty("quality", out var qProp))
-                {
-                    int q = qProp.GetInt32();
-                    if (!supportedQns.Contains(q)) supportedQns.Add(q);
-                }
+                int q = fmt.GetInt32Safe("quality", 0);
+                if (q > 0 && !supportedQns.Contains(q)) supportedQns.Add(q);
             }
         }
 
@@ -603,9 +611,9 @@ public sealed class BiliAPIService
             durls.GetArrayLength() > 0)
         {
             var first = durls[0];
-            if (first.TryGetProperty("url", out var uProp) && uProp.GetString() is { } mp4Url)
+            if (first.GetStringSafe("url") is { } mp4Url && !string.IsNullOrEmpty(mp4Url))
             {
-                int qn = dataObj.TryGetProperty("quality", out var qProp) ? qProp.GetInt32() : 64;
+                int qn = dataObj.GetInt32Safe("quality", 64);
                 string label = QualityLabels.GetValueOrDefault(qn, "高清");
                 options.Add(new BiliQualityOption($"mp4-{qn}", qn, label, null, null, mp4Url, false, false));
             }
@@ -654,12 +662,10 @@ public sealed class BiliAPIService
 
     private static BiliDashStream? ParseDashItem(JsonElement dict)
     {
-        if (!dict.TryGetProperty("id", out var idProp)) return null;
-        int id = idProp.GetInt32();
+        int id = dict.GetInt32Safe("id", 0);
+        if (id <= 0) return null;
 
-        string? baseUrl = null;
-        if (dict.TryGetProperty("baseUrl", out var bu1)) baseUrl = bu1.GetString();
-        else if (dict.TryGetProperty("base_url", out var bu2)) baseUrl = bu2.GetString();
+        string? baseUrl = dict.GetStringSafe("baseUrl") ?? dict.GetStringSafe("base_url");
         if (string.IsNullOrEmpty(baseUrl)) return null;
 
         var backups = new List<string>();
@@ -671,14 +677,14 @@ public sealed class BiliAPIService
         {
             foreach (var item in backupArr.EnumerateArray())
             {
-                if (item.GetString() is { } s && !string.IsNullOrEmpty(s))
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s && !string.IsNullOrEmpty(s))
                     backups.Add(s);
             }
         }
 
-        string codecs = dict.TryGetProperty("codecs", out var cProp) ? (cProp.GetString() ?? "") : "";
-        int bandwidth = dict.TryGetProperty("bandwidth", out var bwProp) ? bwProp.GetInt32() : 0;
-        int codecid = dict.TryGetProperty("codecid", out var cidProp) ? cidProp.GetInt32() : 7;
+        string codecs = dict.GetStringSafe("codecs") ?? "";
+        long bandwidth = dict.GetInt64Safe("bandwidth", 0);
+        int codecid = dict.GetInt32Safe("codecid", 7);
 
         return new BiliDashStream(id, baseUrl, backups, codecs, bandwidth, codecid);
     }
@@ -702,12 +708,12 @@ public sealed class BiliAPIService
             if (!doc.RootElement.TryGetProperty("data", out var d))
                 return new AccountCheckResult(AccountCheckStatus.NetworkError);
 
-            bool isLogin = d.TryGetProperty("isLogin", out var lProp) && lProp.GetBoolean();
+            bool isLogin = d.GetBoolSafe("isLogin", false);
             if (!isLogin)
                 return new AccountCheckResult(AccountCheckStatus.LoggedOut);
 
-            string uname = d.TryGetProperty("uname", out var uProp) ? (uProp.GetString() ?? "哔哩哔哩用户") : "哔哩哔哩用户";
-            bool isVip = d.TryGetProperty("vipStatus", out var vProp) && vProp.GetInt32() == 1;
+            string uname = d.GetStringSafe("uname") ?? "哔哩哔哩用户";
+            bool isVip = d.GetInt32Safe("vipStatus", 0) == 1;
             return new AccountCheckResult(AccountCheckStatus.LoggedIn, new BiliAccountInfo(uname, isVip));
         }
         catch
@@ -747,13 +753,13 @@ public sealed class BiliAPIService
 
         using var resp = await _http.SendAsync(req);
         using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
-        if (!doc.RootElement.TryGetProperty("data", out var dataObj) ||
-            !dataObj.TryGetProperty("code", out var codeProp))
+        if (!doc.RootElement.TryGetProperty("data", out var dataObj) || dataObj.ValueKind != JsonValueKind.Object)
         {
             return new QrPollResult(QrPollState.Waiting);
         }
 
-        int code = codeProp.GetInt32();
+        int code = dataObj.GetInt32Safe("code", -1);
+        if (code < 0) return new QrPollResult(QrPollState.Waiting);
         if (code == 0)
         {
             WbiSigner.Shared.InvalidateCache();

@@ -4,23 +4,19 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Bssist</AssemblyName>
     <RootNamespace>Bssist</RootNamespace>
     <ApplicationIcon>AppIcon.ico</ApplicationIcon>
-    <Version>1.2.1</Version>
+    <Version>1.3.0</Version>
     <InvariantGlobalization>true</InvariantGlobalization>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>none</DebugType>
-    <DefaultItemExcludes>$(DefaultItemExcludes);Installer/**;publish/**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);Installer/**;publish/**;App.xaml;App.xaml.cs;MainWindow.xaml;MainWindow.xaml.cs</DefaultItemExcludes>
   </PropertyGroup>
-
-  <ItemGroup>
-    <Resource Include="AppIcon.ico" />
-  </ItemGroup>
 
 </Project>
