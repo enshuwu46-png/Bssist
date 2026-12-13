@@ -80,6 +80,7 @@ final class BiliAPIService {
         126: "杜比视界",
         125: "HDR",
         120: "4K",
+        118: "2K",
         116: "1080P60",
         112: "1080P+",
         80: "1080P",
@@ -166,6 +167,14 @@ final class BiliAPIService {
         }
 
         return parts.joined(separator: "; ")
+    }
+
+    /// Pre-warms Bilibili device fingerprint (buvid3/buvid4) and WBI mixin signature key in the background at launch.
+    func prewarm(sessdata: String?) {
+        Task.detached(priority: .utility) {
+            let cookieHeader = await self.buildCookieHeader(sessdata: sessdata)
+            await WbiSigner.shared.prewarm(cookieHeader: cookieHeader)
+        }
     }
 
     private func ensureBuvid(forceRefresh: Bool = false) async {
@@ -737,6 +746,7 @@ final class BiliAPIService {
                   let dataObj = json["data"] as? [String: Any] else {
                 return .networkError
             }
+            await WbiSigner.shared.ingestNavJSON(dataObj)
             guard let isLogin = dataObj["isLogin"] as? Bool, isLogin else {
                 return .loggedOut
             }

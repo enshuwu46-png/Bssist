@@ -230,7 +230,8 @@ final class YouTubeAPIService {
                     codecid = 13
                 }
 
-                if codecid == 13 && !hasFFmpeg {
+                // Native Mp4BoxMuxer + AVFoundation handle all video/mp4 (AVC, HEVC, AV1) without FFmpeg; only WebM needs FFmpeg
+                if !isMP4 && !hasFFmpeg {
                     continue
                 }
 

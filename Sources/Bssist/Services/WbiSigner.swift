@@ -19,6 +19,24 @@ actor WbiSigner {
         lastFetchDate = nil
     }
 
+    func prewarm(cookieHeader: String) async {
+        _ = await getMixinKey(cookieHeader: cookieHeader)
+    }
+
+    func ingestNavJSON(_ dataObj: [String: Any]) {
+        guard let wbiImg = dataObj["wbi_img"] as? [String: Any],
+              let imgUrl = wbiImg["img_url"] as? String,
+              let subUrl = wbiImg["sub_url"] as? String else {
+            return
+        }
+        let imgKey = URL(fileURLWithPath: imgUrl).deletingPathExtension().lastPathComponent
+        let subKey = URL(fileURLWithPath: subUrl).deletingPathExtension().lastPathComponent
+        let rawKey = Array(imgKey + subKey)
+        guard rawKey.count >= 64 else { return }
+        cachedMixinKey = String(mixinKeyEncTab.prefix(32).map { rawKey[$0] })
+        lastFetchDate = Date()
+    }
+
     func sign(params: [String: String], cookieHeader: String) async -> [String: String] {
         guard let mixinKey = await getMixinKey(cookieHeader: cookieHeader) else {
             return params

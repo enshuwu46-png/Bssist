@@ -112,6 +112,15 @@ public sealed class SegmentCheckpointStore
     public void MarkSegmentCompleted(string key, int index) =>
         _completed.GetOrAdd(key, _ => new ConcurrentDictionary<int, byte>())[index] = 1;
 
+    public bool HasCompletedSegments(string key) =>
+        _completed.TryGetValue(key, out var set) && !set.IsEmpty;
+
+    public void ResetFile(string key)
+    {
+        _completed.TryRemove(key, out _);
+        _knownLengths.TryRemove(key, out _);
+    }
+
     public void Reset()
     {
         _completed.Clear();
@@ -124,15 +133,17 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
     public Guid Id { get; } = Guid.NewGuid();
     public string Bvid { get; }
     public long Cid { get; }
+    public long? EpId { get; }
     public string Title { get; }
     public string? PageTitle { get; }
     public string? CoverUrl { get; }
-    public BiliQualityOption Quality { get; }
+    public BiliQualityOption Quality { get; set; }
     public string DestinationDirectory { get; }
     public VideoPlatform Platform { get; }
     public SegmentCheckpointStore Checkpoints { get; } = new();
 
     public CancellationTokenSource? Cts { get; set; }
+    public long CompletedFileSizeBytes { get; set; }
 
     private TaskStateKind _state = TaskStateKind.Queued;
     private double _progress;
@@ -150,10 +161,12 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
         string? coverUrl,
         BiliQualityOption quality,
         string destinationDirectory,
-        VideoPlatform platform)
+        VideoPlatform platform,
+        long? epId = null)
     {
         Bvid = bvid;
         Cid = cid;
+        EpId = epId;
         Title = title;
         PageTitle = pageTitle;
         CoverUrl = coverUrl;
@@ -286,18 +299,41 @@ public sealed class DownloadTaskItem : INotifyPropertyChanged
 
     public string TelemetryText => _state switch
     {
-        TaskStateKind.Queued => "排队中",
-        TaskStateKind.Downloading => _totalBytes > 0
-            ? $"{FormatBytes(_completedBytes)}/{FormatBytes(_totalBytes)} · {FormatSpeed(_speedBps)} · {_progress * 100:F0}%"
-            : $"{FormatSpeed(_speedBps)} · {_progress * 100:F0}%",
+        TaskStateKind.Queued => _completedBytes > 0
+            ? $"排队中 · {_progress * 100:F0}%"
+            : "排队中",
+        TaskStateKind.Downloading => BuildDownloadingTelemetry(),
         TaskStateKind.Paused => _totalBytes > 0
             ? $"已暂停 · {FormatBytes(_completedBytes)}/{FormatBytes(_totalBytes)} · {_progress * 100:F0}%"
             : $"已暂停 · {_progress * 100:F0}%",
         TaskStateKind.Muxing => "合成中",
-        TaskStateKind.Completed => "已完成",
+        TaskStateKind.Completed => CompletedFileSizeBytes > 0
+            ? $"已完成 · {FormatBytes(CompletedFileSizeBytes)}"
+            : "已完成",
         TaskStateKind.Failed => string.IsNullOrEmpty(_errorMessage) ? "下载失败" : _errorMessage!,
         _ => ""
     };
+
+    private string BuildDownloadingTelemetry()
+    {
+        string eta = FormatEta(_totalBytes - _completedBytes, _speedBps);
+        string etaSuffix = string.IsNullOrEmpty(eta) ? "" : $" · {eta}";
+        if (_totalBytes > 0)
+        {
+            return $"{FormatBytes(_completedBytes)}/{FormatBytes(_totalBytes)} · {FormatSpeed(_speedBps)} · {_progress * 100:F0}%{etaSuffix}";
+        }
+        return $"{FormatSpeed(_speedBps)} · {_progress * 100:F0}%";
+    }
+
+    public static string FormatEta(long remainingBytes, double speedBps)
+    {
+        if (remainingBytes <= 0 || speedBps < 16384) return "";
+        int secs = (int)Math.Ceiling(remainingBytes / speedBps);
+        if (secs <= 0 || secs > 86400) return "";
+        if (secs >= 3600)
+            return $"剩余 {secs / 3600}:{(secs % 3600) / 60:D2}:{secs % 60:D2}";
+        return $"剩余 {secs / 60:D2}:{secs % 60:D2}";
+    }
 
     public void UpdateProgress(double progress, double speedBps, long completedBytes, long totalBytes)
     {

@@ -52,9 +52,13 @@ public sealed class MainForm : Form
     private int _maxQueueScroll;
     private Point _mousePos = new(-1, -1);
     private bool _mouseDown;
+    private string? _hoveredHitKey;
     private readonly List<HitRegion> _hitRegions = [];
+    private readonly List<(Rectangle Bounds, DownloadTaskItem Item)> _taskRowDoubleClickRegions = [];
     private readonly ToolTip _toolTip = new() { InitialDelay = 350, ReshowDelay = 150, ShowAlways = true };
     private string? _lastHoveredTooltip;
+    private long _lastProgressPaintTicks;
+    private readonly System.Windows.Forms.Timer _throttledRepaintTimer = new() { Interval = 70 };
 
     // Native Win32 EDIT Controls (100% crash-free in CrossOver / Wine & Windows)
     private readonly TextBox _urlInputBox;
@@ -105,6 +109,7 @@ public sealed class MainForm : Form
         DoubleBuffered = true;
 
         Text = "Bssist";
+        KeyPreview = true;
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(18, 18, 20);
         ForeColor = Color.FromArgb(245, 245, 247);
@@ -174,8 +179,16 @@ public sealed class MainForm : Form
             ShortcutsEnabled = true
         };
         _cookieHostPanel.Click += (_, _) => _cookieInputBox.Focus();
+        _cookieInputBox.KeyDown += CookieInputBox_KeyDown;
         _cookieHostPanel.Controls.Add(_cookieInputBox);
         Controls.Add(_cookieHostPanel);
+
+        _throttledRepaintTimer.Tick += (_, _) =>
+        {
+            _throttledRepaintTimer.Stop();
+            _lastProgressPaintTicks = Stopwatch.GetTimestamp();
+            if (!IsDisposed) Invalidate();
+        };
 
         ApplyDpiMetrics(DeviceDpi > 0 ? DeviceDpi : 96, resizeWindow: true);
         SyncInputVisibility();
@@ -184,7 +197,7 @@ public sealed class MainForm : Form
         _cookieInputBox.Text = _sessdata;
 
         DownloadManager.Shared.Tasks.CollectionChanged += OnTasksCollectionChanged;
-        DownloadManager.Shared.PropertyChanged += (_, _) => SafeInvalidate();
+        DownloadManager.Shared.PropertyChanged += OnDownloadManagerPropertyChanged;
 
         foreach (var existing in DownloadManager.Shared.Tasks)
             existing.PropertyChanged += OnTaskItemPropertyChanged;
@@ -427,6 +440,7 @@ public sealed class MainForm : Form
             return;
         }
 
+        BiliAPIService.Shared.Prewarm(_sessdata);
         await RefreshAccountStatusAsync();
         TryInspectClipboardOnStartup();
     }
@@ -514,14 +528,57 @@ public sealed class MainForm : Form
         SafeInvalidate();
     }
 
-    private void OnTaskItemPropertyChanged(object? sender, PropertyChangedEventArgs e) => SafeInvalidate();
+    private void OnDownloadManagerPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(DownloadManager.TotalSpeedBps))
+            SafeInvalidateThrottled();
+        else
+            SafeInvalidateImmediate();
+    }
 
-    private void SafeInvalidate()
+    private void OnTaskItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(DownloadTaskItem.State) or nameof(DownloadTaskItem.OutputFilePath) or nameof(DownloadTaskItem.ErrorMessage))
+            SafeInvalidateImmediate();
+        else
+            SafeInvalidateThrottled();
+    }
+
+    private void SafeInvalidateImmediate()
     {
         if (IsDisposed) return;
-        if (InvokeRequired) BeginInvoke(new Action(Invalidate));
-        else Invalidate();
+        if (InvokeRequired)
+        {
+            BeginInvoke(new Action(SafeInvalidateImmediate));
+            return;
+        }
+        _throttledRepaintTimer.Stop();
+        _lastProgressPaintTicks = Stopwatch.GetTimestamp();
+        Invalidate();
     }
+
+    private void SafeInvalidateThrottled()
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(new Action(SafeInvalidateThrottled));
+            return;
+        }
+        long now = Stopwatch.GetTimestamp();
+        if (Stopwatch.GetElapsedTime(_lastProgressPaintTicks, now).TotalMilliseconds >= 65)
+        {
+            _throttledRepaintTimer.Stop();
+            _lastProgressPaintTicks = now;
+            Invalidate();
+        }
+        else if (!_throttledRepaintTimer.Enabled)
+        {
+            _throttledRepaintTimer.Start();
+        }
+    }
+
+    private void SafeInvalidate() => SafeInvalidateImmediate();
 
     protected override void OnResize(EventArgs e)
     {
@@ -664,6 +721,7 @@ public sealed class MainForm : Form
         g.InterpolationMode = InterpolationMode.Bilinear;
 
         _hitRegions.Clear();
+        _taskRowDoubleClickRegions.Clear();
         LayoutNativeInputs();
 
         int w = ClientSize.Width;
@@ -1147,6 +1205,12 @@ public sealed class MainForm : Form
         int contentLeft = rowRect.X + S(36);
         int contentRight = btnRight - S(10);
         int contentW = Math.Max(S(100), contentRight - contentLeft);
+
+        var rowDblClickRect = Rectangle.Intersect(new Rectangle(rowRect.X, rowRect.Y, Math.Max(S(40), contentRight - rowRect.X), rowRect.Height), clipBounds);
+        if (rowDblClickRect.Width > S(20) && rowDblClickRect.Height > S(12))
+        {
+            _taskRowDoubleClickRegions.Add((rowDblClickRect, item));
+        }
 
         int badgeRight = contentRight;
         int badgeH = S(18);
@@ -1650,14 +1714,65 @@ public sealed class MainForm : Form
             _toolTip.SetToolTip(this, tip ?? "");
         }
 
-        Invalidate();
+        string? newHoverKey = hit?.Key;
+        if (newHoverKey != _hoveredHitKey)
+        {
+            _hoveredHitKey = newHoverKey;
+            Invalidate();
+        }
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
         _mousePos = new Point(-1, -1);
-        Invalidate();
+        if (_hoveredHitKey is not null)
+        {
+            _hoveredHitKey = null;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        base.OnMouseDoubleClick(e);
+        if (e.Button != MouseButtons.Left || _showAuthModal) return;
+
+        for (int i = _taskRowDoubleClickRegions.Count - 1; i >= 0; i--)
+        {
+            var (bounds, item) = _taskRowDoubleClickRegions[i];
+            if (bounds.Contains(e.Location))
+            {
+                if (item.IsCompleted) PlayTaskFile(item);
+                else if (item.CanPauseOrResume) DownloadManager.Shared.TogglePauseResume(item);
+                return;
+            }
+        }
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Escape)
+        {
+            if (_showAuthModal)
+            {
+                CloseAuthModal();
+                e.Handled = true;
+            }
+            else if (_showEasterEgg)
+            {
+                _showEasterEgg = false;
+                Invalidate();
+                e.Handled = true;
+            }
+        }
+        else if (e.Control && e.KeyCode == Keys.V && !_showAuthModal && !_urlInputBox.Focused)
+        {
+            PasteAndResolve();
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+        }
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -1720,6 +1835,16 @@ public sealed class MainForm : Form
             e.SuppressKeyPress = true;
             e.Handled = true;
             _ = ResolveInputAsync();
+        }
+    }
+
+    private void CookieInputBox_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Enter)
+        {
+            e.SuppressKeyPress = true;
+            e.Handled = true;
+            _ = ConfirmManualCookieAsync();
         }
     }
 
@@ -2209,6 +2334,8 @@ public sealed class MainForm : Form
     {
         if (disposing)
         {
+            _throttledRepaintTimer.Stop();
+            _throttledRepaintTimer.Dispose();
             _qrPollCts?.Cancel();
             _qrBitmap?.Dispose();
             _coverImage?.Dispose();

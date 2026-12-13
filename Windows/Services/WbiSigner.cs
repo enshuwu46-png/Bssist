@@ -6,6 +6,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Bssist.Services;
@@ -22,6 +23,7 @@ public sealed class WbiSigner
         22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52
     ];
 
+    private readonly SemaphoreSlim _mutex = new(1, 1);
     private string? _cachedMixinKey;
     private DateTime _lastFetchTime = DateTime.MinValue;
 
@@ -29,6 +31,36 @@ public sealed class WbiSigner
     {
         _cachedMixinKey = null;
         _lastFetchTime = DateTime.MinValue;
+    }
+
+    public async Task PrewarmAsync(string cookieHeader, HttpClient httpClient)
+    {
+        _ = await GetMixinKeyAsync(cookieHeader, httpClient);
+    }
+
+    public void IngestNavData(JsonElement dataObj)
+    {
+        try
+        {
+            if (!dataObj.TryGetProperty("wbi_img", out var wbiImg) || wbiImg.ValueKind != JsonValueKind.Object)
+                return;
+            string imgUrl = wbiImg.TryGetProperty("img_url", out var iProp) ? (iProp.GetString() ?? "") : "";
+            string subUrl = wbiImg.TryGetProperty("sub_url", out var sProp) ? (sProp.GetString() ?? "") : "";
+            if (string.IsNullOrEmpty(imgUrl) || string.IsNullOrEmpty(subUrl)) return;
+
+            string imgKey = Path.GetFileNameWithoutExtension(new Uri(imgUrl).AbsolutePath);
+            string subKey = Path.GetFileNameWithoutExtension(new Uri(subUrl).AbsolutePath);
+            string rawKey = imgKey + subKey;
+            if (rawKey.Length < 64) return;
+
+            var sb = new StringBuilder(32);
+            for (int i = 0; i < 32; i++)
+                sb.Append(rawKey[MixinKeyEncTab[i]]);
+
+            _cachedMixinKey = sb.ToString();
+            _lastFetchTime = DateTime.UtcNow;
+        }
+        catch { }
     }
 
     public async Task<Dictionary<string, string>> SignAsync(
@@ -68,8 +100,15 @@ public sealed class WbiSigner
             return _cachedMixinKey;
         }
 
+        await _mutex.WaitAsync();
         try
         {
+            if (!string.IsNullOrEmpty(_cachedMixinKey) &&
+                (DateTime.UtcNow - _lastFetchTime).TotalMinutes < 30)
+            {
+                return _cachedMixinKey;
+            }
+
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.bilibili.com/x/web-interface/nav");
             req.Headers.TryAddWithoutValidation("Referer", "https://www.bilibili.com");
             req.Headers.TryAddWithoutValidation("User-Agent", BiliAPIService.UserAgent);
@@ -80,32 +119,21 @@ public sealed class WbiSigner
 
             using var resp = await httpClient.SendAsync(req);
             using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync());
-            if (!doc.RootElement.TryGetProperty("data", out var dataObj) ||
-                !dataObj.TryGetProperty("wbi_img", out var wbiImg))
+            if (!doc.RootElement.TryGetProperty("data", out var dataObj))
             {
                 return null;
             }
 
-            string imgUrl = wbiImg.GetProperty("img_url").GetString() ?? "";
-            string subUrl = wbiImg.GetProperty("sub_url").GetString() ?? "";
-            string imgKey = Path.GetFileNameWithoutExtension(new Uri(imgUrl).AbsolutePath);
-            string subKey = Path.GetFileNameWithoutExtension(new Uri(subUrl).AbsolutePath);
-            string rawKey = imgKey + subKey;
-
-            if (rawKey.Length < 64) return null;
-            var sb = new StringBuilder(32);
-            for (int i = 0; i < 32; i++)
-            {
-                sb.Append(rawKey[MixinKeyEncTab[i]]);
-            }
-
-            _cachedMixinKey = sb.ToString();
-            _lastFetchTime = DateTime.UtcNow;
+            IngestNavData(dataObj);
             return _cachedMixinKey;
         }
         catch
         {
             return null;
+        }
+        finally
+        {
+            _mutex.Release();
         }
     }
 }

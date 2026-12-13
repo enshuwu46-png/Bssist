@@ -44,7 +44,9 @@ struct ContentView: View {
         }
         .frame(minWidth: 520, minHeight: 520)
         .onAppear {
+            BiliAPIService.shared.prewarm(sessdata: sessdata)
             verifyAccountStatus()
+            tryInspectClipboardOnStartup()
         }
         .onChange(of: sessdata) { _ in
             verifyAccountStatus()
@@ -234,7 +236,7 @@ struct ContentView: View {
 
                 Button {
                     if let pasted = NSPasteboard.general.string(forType: .string) {
-                        urlInput = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                        urlInput = BiliAPIService.sanitizeRawInput(pasted)
                         resolveInput()
                     }
                 } label: {
@@ -353,7 +355,7 @@ struct ContentView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.down")
                             .font(.system(size: 11, weight: .semibold))
-                        Text("下载")
+                        Text(selectedPageIDs.count > 1 ? "下载 (\(selectedPageIDs.count))" : "下载")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(Color(nsColor: .windowBackgroundColor))
@@ -437,24 +439,20 @@ struct ContentView: View {
                             selectedPageIDs = Set(video.pages.map(\.cid))
                         }
                     } label: {
-                        Text(selectedPageIDs.count == video.pages.count ? "全选" : "分集")
+                        Text(selectedPageIDs.count == video.pages.count ? "单选" : "全选")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.secondary)
                             .frame(width: 26, alignment: .leading)
                     }
                     .buttonStyle(.plain)
-                    .help("点击全选或取消全选")
+                    .help("点击全选或恢复单集选择")
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(video.pages) { page in
                                 let isSelected = selectedPageIDs.contains(page.cid)
                                 Button {
-                                    if isSelected && selectedPageIDs.count > 1 {
-                                        selectedPageIDs.remove(page.cid)
-                                    } else {
-                                        selectedPageIDs.insert(page.cid)
-                                    }
+                                    handlePageSelection(page, in: video)
                                 } label: {
                                     Text("第\(page.page)集")
                                         .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
@@ -602,6 +600,72 @@ struct ContentView: View {
 
     // MARK: - Actions
 
+    private func tryInspectClipboardOnStartup() {
+        guard urlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let raw = NSPasteboard.general.string(forType: .string) else { return }
+        let clip = BiliAPIService.sanitizeRawInput(raw)
+        guard !clip.isEmpty else { return }
+
+        let lower = clip.lowercased()
+        let isBili = lower.contains("bilibili.com/")
+            || lower.contains("b23.tv/")
+            || lower.contains("bili2233.cn/")
+            || BiliAPIService.shared.extractBVID(from: clip) != nil
+        let isYT = YouTubeAPIService.shared.isYouTubeInput(clip)
+            && (lower.contains("youtube.com") || lower.contains("youtu.be"))
+
+        if isBili || isYT {
+            urlInput = clip
+            resolveInput()
+        }
+    }
+
+    private func applyQualityOptions(_ options: [BiliQualityOption]) {
+        qualityOptions = options
+        if let prev = selectedQuality,
+           let matched = options.first(where: { !$0.requiresAuth && $0.qn == prev.qn && $0.isAudioOnly == prev.isAudioOnly }) {
+            selectedQuality = matched
+            return
+        }
+        selectedQuality = options.first(where: { !$0.isAudioOnly && !$0.requiresAuth })
+            ?? options.first(where: { !$0.requiresAuth })
+            ?? options.first
+    }
+
+    private func handlePageSelection(_ page: BiliPage, in video: BiliVideoInfo) {
+        if selectedPageIDs.contains(page.cid) {
+            if selectedPageIDs.count > 1 {
+                selectedPageIDs.remove(page.cid)
+            }
+        } else {
+            selectedPageIDs.insert(page.cid)
+        }
+
+        if selectedPageIDs.count == 1,
+           video.platform == .bilibili,
+           let activeCid = selectedPageIDs.first,
+           let activePage = video.pages.first(where: { $0.cid == activeCid }) {
+            isLoadingQualities = true
+            Task {
+                if let opts = try? await BiliAPIService.shared.fetchQualityOptions(
+                    bvid: activePage.bvid ?? video.bvid,
+                    cid: activePage.cid,
+                    sessdata: sessdata,
+                    epId: activePage.epId
+                ) {
+                    await MainActor.run {
+                        self.applyQualityOptions(opts)
+                        self.isLoadingQualities = false
+                    }
+                } else {
+                    await MainActor.run {
+                        self.isLoadingQualities = false
+                    }
+                }
+            }
+        }
+    }
+
     private func verifyAccountStatus() {
         let currentCookie = sessdata.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !currentCookie.isEmpty else {
@@ -672,9 +736,7 @@ struct ContentView: View {
                 )
 
                 await MainActor.run {
-                    self.qualityOptions = options
-                    self.selectedQuality = options.first(where: { !$0.isAudioOnly && !$0.requiresAuth })
-                        ?? options.first(where: { !$0.requiresAuth })
+                    self.applyQualityOptions(options)
                     self.isLoadingQualities = false
                 }
             } catch {
@@ -689,19 +751,18 @@ struct ContentView: View {
 
     private func refreshCurrentVideoQualities() {
         guard let info = currentVideo, info.platform == .bilibili else { return }
-        let defaultPage = info.pages[info.defaultPageIndex]
+        let activeCid = selectedPageIDs.first
+        let targetPage = info.pages.first(where: { $0.cid == activeCid }) ?? info.pages[info.defaultPageIndex]
         isLoadingQualities = true
         Task {
             if let options = try? await BiliAPIService.shared.fetchQualityOptions(
-                bvid: defaultPage.bvid ?? info.bvid,
-                cid: defaultPage.cid,
+                bvid: targetPage.bvid ?? info.bvid,
+                cid: targetPage.cid,
                 sessdata: sessdata,
-                epId: defaultPage.epId
+                epId: targetPage.epId
             ) {
                 await MainActor.run {
-                    self.qualityOptions = options
-                    self.selectedQuality = options.first(where: { !$0.isAudioOnly && !$0.requiresAuth })
-                        ?? options.first(where: { !$0.requiresAuth })
+                    self.applyQualityOptions(options)
                     self.isLoadingQualities = false
                 }
             } else {
@@ -713,15 +774,15 @@ struct ContentView: View {
     }
 
     private func triggerDownload(for video: BiliVideoInfo) {
-        guard let baseQuality = selectedQuality else { return }
+        guard let baseQuality = selectedQuality, !baseQuality.requiresAuth else { return }
         let pagesToDownload = video.pages.filter { selectedPageIDs.contains($0.cid) }
         guard !pagesToDownload.isEmpty else { return }
 
-        let firstPageCid = video.pages[video.defaultPageIndex].cid
+        let singleReadyCid: Int? = pagesToDownload.count == 1 ? pagesToDownload.first?.cid : video.pages[video.defaultPageIndex].cid
 
         Task {
             for page in pagesToDownload {
-                if page.cid == firstPageCid {
+                if video.platform == .youtube || page.cid == singleReadyCid {
                     await MainActor.run {
                         downloadManager.enqueue(info: video, page: page, quality: baseQuality)
                     }
@@ -732,13 +793,18 @@ struct ContentView: View {
                         sessdata: sessdata,
                         epId: page.epId
                     ) {
-                        let matched = pageOptions.first(where: { $0.id == baseQuality.id })
-                            ?? pageOptions.first(where: { $0.isAudioOnly == baseQuality.isAudioOnly && !$0.requiresAuth })
+                        let matched = pageOptions.first(where: { !$0.requiresAuth && $0.id == baseQuality.id })
+                            ?? pageOptions.first(where: { !$0.requiresAuth && $0.isAudioOnly == baseQuality.isAudioOnly && $0.qn == baseQuality.qn })
+                            ?? pageOptions.first(where: { !$0.requiresAuth && $0.isAudioOnly == baseQuality.isAudioOnly })
                             ?? pageOptions.first(where: { !$0.requiresAuth })
                         if let matched {
                             await MainActor.run {
                                 downloadManager.enqueue(info: video, page: page, quality: matched)
                             }
+                        }
+                    } else {
+                        await MainActor.run {
+                            downloadManager.enqueue(info: video, page: page, quality: baseQuality)
                         }
                     }
                 }

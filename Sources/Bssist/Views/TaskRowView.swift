@@ -60,9 +60,23 @@ struct TaskRowView: View {
             .onTapGesture(count: 2) {
                 if case .completed(let url) = item.status {
                     NSWorkspace.shared.open(url)
-                } else if item.status.isRunning || item.status.isPaused {
+                } else if item.status.isRunning || item.status == .queued || item.status.isPaused {
                     onTogglePause()
                 }
+            }
+            .contextMenu {
+                if item.status.isRunning || item.status == .queued || item.status.isPaused {
+                    Button(item.status.isPaused ? "继续下载" : "暂停下载", action: onTogglePause)
+                }
+                if case .completed(let url) = item.status {
+                    Button("播放文件") { NSWorkspace.shared.open(url) }
+                    Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                }
+                if case .failed = item.status {
+                    Button("重试下载", action: onRetry)
+                }
+                Divider()
+                Button("移除任务", action: onRemove)
             }
         }
         .onHover { hovering in
@@ -128,10 +142,11 @@ struct TaskRowView: View {
     private var telemetryLabel: some View {
         switch item.status {
         case .queued:
-            Text("排队中")
+            Text(item.savedCompletedBytes > 0 ? String(format: "排队中 · %.0f%%", item.savedProgress * 100) : "排队中")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
         case .downloading(let progress, let speedBps, let comp, let tot):
+            let etaText = formatETA(remainingBytes: tot - comp, speedBps: speedBps)
             HStack(spacing: 5) {
                 if tot > 0 {
                     Text("\(formatBytes(comp))/\(formatBytes(tot))")
@@ -140,6 +155,10 @@ struct TaskRowView: View {
                 Text(formatSpeed(speedBps))
                 Text("·")
                 Text(String(format: "%.0f%%", progress * 100))
+                if !etaText.isEmpty {
+                    Text("·")
+                    Text(etaText)
+                }
             }
             .font(.system(size: 10, design: .monospaced))
             .foregroundStyle(.secondary)
@@ -162,7 +181,7 @@ struct TaskRowView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
         case .completed:
-            Text("已完成")
+            Text(item.completedFileSizeBytes > 0 ? "已完成 · \(formatBytes(item.completedFileSizeBytes))" : "已完成")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
         case .failed(let msg):
@@ -269,5 +288,15 @@ struct TaskRowView: View {
             return String(format: "%.1f MB", mb)
         }
         return String(format: "%.0f KB", Double(bytes) / 1024)
+    }
+
+    private func formatETA(remainingBytes: Int64, speedBps: Double) -> String {
+        guard remainingBytes > 0, speedBps >= 16384 else { return "" }
+        let secs = Int(ceil(Double(remainingBytes) / speedBps))
+        guard secs > 0, secs <= 86400 else { return "" }
+        if secs >= 3600 {
+            return String(format: "剩余 %d:%02d:%02d", secs / 3600, (secs % 3600) / 60, secs % 60)
+        }
+        return String(format: "剩余 %02d:%02d", secs / 60, secs % 60)
     }
 }

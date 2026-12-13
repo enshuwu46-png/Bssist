@@ -129,39 +129,71 @@ public static class Mp4BoxMuxer
 
         byte[] mergedMoov = MergeMoovBoxes(vMoovBytes, aMoovBytes);
 
-        using var outStream = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, 262144);
-        outStream.Write(ftypBytes);
-        outStream.Write(mergedMoov);
+        string tempOutput = Path.Combine(
+            Path.GetDirectoryName(outputPath) ?? Path.GetTempPath(),
+            $".{Guid.NewGuid():N}.muxing.mp4");
 
-        // Collect (moof, mdat) fragment pairs from video (Track 1) and audio (Track 2)
-        var vFragments = CollectFragments(vBoxes);
-        var aFragments = CollectFragments(aBoxes);
-
-        uint seqNumber = 1;
-        int vIdx = 0, aIdx = 0;
-        byte[] copyBuffer = new byte[262144];
-
-        while (vIdx < vFragments.Count || aIdx < aFragments.Count)
+        try
         {
-            ct.ThrowIfCancellationRequested();
-
-            if (vIdx < vFragments.Count)
+            using (var outStream = new FileStream(tempOutput, FileMode.Create, FileAccess.Write, FileShare.None, 262144))
             {
-                var (moof, mdat) = vFragments[vIdx++];
-                byte[] moofBytes = ReadBoxBytes(vStream, moof);
-                PatchMoofSequenceAndTrackId(moofBytes, seqNumber++, trackId: 1);
-                outStream.Write(moofBytes);
-                CopyStreamSlice(vStream, mdat.Offset, mdat.Size, outStream, copyBuffer);
+                outStream.Write(ftypBytes);
+                outStream.Write(mergedMoov);
+
+                // Collect (moof, mdat) fragment pairs from video (Track 1) and audio (Track 2)
+                var vFragments = CollectFragments(vBoxes);
+                var aFragments = CollectFragments(aBoxes);
+                int vTotal = Math.Max(1, vFragments.Count);
+                int aTotal = Math.Max(1, aFragments.Count);
+
+                uint seqNumber = 1;
+                int vIdx = 0, aIdx = 0;
+                byte[] copyBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(262144);
+                try
+                {
+                    // Proportional interleaving keeps audio & video fragments co-located across large 4K/8K files
+                    while (vIdx < vFragments.Count || aIdx < aFragments.Count)
+                    {
+                        ct.ThrowIfCancellationRequested();
+
+                        bool takeVideo = vIdx < vFragments.Count && aIdx < aFragments.Count
+                            ? ((double)vIdx / vTotal) <= ((double)aIdx / aTotal)
+                            : vIdx < vFragments.Count;
+
+                        if (takeVideo)
+                        {
+                            var (moof, mdat) = vFragments[vIdx++];
+                            long newMoofOffset = outStream.Position;
+                            byte[] moofBytes = ReadBoxBytes(vStream, moof);
+                            PatchMoofHeader(moofBytes, seqNumber++, trackId: 1, oldMoofOffset: moof.Offset, newMoofOffset: newMoofOffset);
+                            outStream.Write(moofBytes);
+                            CopyStreamSlice(vStream, mdat.Offset, mdat.Size, outStream, copyBuffer);
+                        }
+                        else if (aIdx < aFragments.Count)
+                        {
+                            var (moof, mdat) = aFragments[aIdx++];
+                            long newMoofOffset = outStream.Position;
+                            byte[] moofBytes = ReadBoxBytes(aStream, moof);
+                            PatchMoofHeader(moofBytes, seqNumber++, trackId: 2, oldMoofOffset: moof.Offset, newMoofOffset: newMoofOffset);
+                            outStream.Write(moofBytes);
+                            CopyStreamSlice(aStream, mdat.Offset, mdat.Size, outStream, copyBuffer);
+                        }
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(copyBuffer);
+                }
+
+                outStream.Flush(flushToDisk: false);
             }
 
-            if (aIdx < aFragments.Count)
-            {
-                var (moof, mdat) = aFragments[aIdx++];
-                byte[] moofBytes = ReadBoxBytes(aStream, moof);
-                PatchMoofSequenceAndTrackId(moofBytes, seqNumber++, trackId: 2);
-                outStream.Write(moofBytes);
-                CopyStreamSlice(aStream, mdat.Offset, mdat.Size, outStream, copyBuffer);
-            }
+            File.Move(tempOutput, outputPath, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tempOutput)) File.Delete(tempOutput); } catch { }
+            throw;
         }
     }
 
@@ -284,7 +316,7 @@ public static class Mp4BoxMuxer
         }
     }
 
-    private static void PatchMoofSequenceAndTrackId(byte[] moofBytes, uint sequenceNumber, uint trackId)
+    private static void PatchMoofHeader(byte[] moofBytes, uint sequenceNumber, uint trackId, long oldMoofOffset, long newMoofOffset)
     {
         var children = ParseChildBoxes(moofBytes, 8, moofBytes.Length);
         foreach (var c in children)
@@ -304,10 +336,21 @@ public static class Mp4BoxMuxer
                 {
                     if (tc.Type == "tfhd")
                     {
-                        int trackIdOffset = (int)tc.Offset + tc.HeaderSize + 4;
+                        int flagsOffset = (int)tc.Offset + tc.HeaderSize;
+                        int trackIdOffset = flagsOffset + 4;
                         if (trackIdOffset + 4 <= moofBytes.Length)
                         {
                             BinaryPrimitives.WriteUInt32BigEndian(moofBytes.AsSpan(trackIdOffset, 4), trackId);
+                            int tfFlags = (moofBytes[flagsOffset + 1] << 16)
+                                        | (moofBytes[flagsOffset + 2] << 8)
+                                        | moofBytes[flagsOffset + 3];
+                            if ((tfFlags & 0x000001) != 0 && trackIdOffset + 12 <= moofBytes.Length)
+                            {
+                                long oldBase = (long)BinaryPrimitives.ReadUInt64BigEndian(moofBytes.AsSpan(trackIdOffset + 4, 8));
+                                long delta = oldBase - oldMoofOffset;
+                                ulong newBase = (ulong)Math.Max(0, newMoofOffset + delta);
+                                BinaryPrimitives.WriteUInt64BigEndian(moofBytes.AsSpan(trackIdOffset + 4, 8), newBase);
+                            }
                         }
                     }
                 }

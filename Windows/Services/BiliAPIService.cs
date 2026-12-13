@@ -46,6 +46,7 @@ public sealed class BiliAPIService
         [126] = "杜比视界",
         [125] = "HDR",
         [120] = "4K",
+        [118] = "2K",
         [116] = "1080P60",
         [112] = "1080P+",
         [80] = "1080P",
@@ -133,9 +134,32 @@ public sealed class BiliAPIService
         return string.Join("; ", parts);
     }
 
+    public void Prewarm(string? sessdata)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                string cookieHeader = await BuildCookieHeaderAsync(sessdata);
+                await WbiSigner.Shared.PrewarmAsync(cookieHeader, _http);
+            }
+            catch { }
+        });
+    }
+
     private async Task EnsureBuvidAsync(bool forceRefresh = false)
     {
         if (!forceRefresh && !string.IsNullOrEmpty(_cachedBuvid3)) return;
+        if (!forceRefresh)
+        {
+            string? savedB3 = DownloadManager.LoadConfig("BiliBuvid3");
+            if (!string.IsNullOrEmpty(savedB3))
+            {
+                _cachedBuvid3 = savedB3;
+                _cachedBuvid4 = DownloadManager.LoadConfig("BiliBuvid4");
+                return;
+            }
+        }
 
         try
         {
@@ -150,6 +174,11 @@ public sealed class BiliAPIService
                 {
                     _cachedBuvid3 = d.TryGetProperty("b_3", out var b3) ? b3.GetString() : null;
                     _cachedBuvid4 = d.TryGetProperty("b_4", out var b4) ? b4.GetString() : null;
+                    if (!string.IsNullOrEmpty(_cachedBuvid3))
+                    {
+                        DownloadManager.SaveConfig("BiliBuvid3", _cachedBuvid3);
+                        DownloadManager.SaveConfig("BiliBuvid4", _cachedBuvid4);
+                    }
                 }
             }
         }
@@ -528,6 +557,14 @@ public sealed class BiliAPIService
                 if (q > 0 && !supportedQns.Contains(q)) supportedQns.Add(q);
             }
         }
+        else if (dataObj.TryGetProperty("accept_quality", out var aqArr) && aqArr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var qEl in aqArr.EnumerateArray())
+            {
+                if (qEl.ValueKind == JsonValueKind.Number && qEl.TryGetInt32(out int q) && q > 0 && !supportedQns.Contains(q))
+                    supportedQns.Add(q);
+            }
+        }
 
         var options = new List<BiliQualityOption>();
         var unlockedQns = new HashSet<int>();
@@ -708,6 +745,7 @@ public sealed class BiliAPIService
             if (!doc.RootElement.TryGetProperty("data", out var d))
                 return new AccountCheckResult(AccountCheckStatus.NetworkError);
 
+            WbiSigner.Shared.IngestNavData(d);
             bool isLogin = d.GetBoolSafe("isLogin", false);
             if (!isLogin)
                 return new AccountCheckResult(AccountCheckStatus.LoggedOut);

@@ -10,7 +10,7 @@
 - **最高 8K 超清画质与内置扫码登录**：内置 WBI 签名、`buvid` 设备指纹与哔哩哔哩客户端扫码登录（支持手动粘贴 `SESSDATA` 凭据）。
 - **自适应多路分片并发引擎**：根据体积自动切换 `10~16` 线程 HTTP `Range` 分片并发、优选镜像 CDN、绕过 YouTube `googlevideo.com` 单连接限速，支持无锁随机磁盘直写（macOS `pwrite` / Windows `RandomAccess`）与分片级断点续传。
 - **零外部依赖无损 MP4 合成**：
-  - **macOS**：基于原生 `AVFoundation` 直通混流（自动修正 4K/8K HEVC `hev1` → `hvc1` 标签）。
+  - **macOS**：原生 `AVFoundation` 直通混流 + 内置纯 Swift ISO-BMFF (`fMP4`) 双轨无损合成器（原生支持 2K/4K/8K `av01` AV1 / HEVC `hev1`→`hvc1` / AVC，无需预装 `ffmpeg`）。
   - **Windows / CrossOver**：内置纯 C# ISO-BMFF (`fMP4`) 双轨无损合成器（支持 AVC / HEVC / AV1），无需预装 `ffmpeg`。
 
 ## 安装包说明（Releases）

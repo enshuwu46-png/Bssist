@@ -158,6 +158,19 @@ final class SegmentCheckpointStore: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
+    func hasCompletedSegments(for key: String) -> Bool {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return !(completedSegmentsByFile[key]?.isEmpty ?? true)
+    }
+
+    func resetFile(_ key: String) {
+        os_unfair_lock_lock(&lock)
+        completedSegmentsByFile.removeValue(forKey: key)
+        knownTotalBytesByFile.removeValue(forKey: key)
+        os_unfair_lock_unlock(&lock)
+    }
+
     func reset() {
         os_unfair_lock_lock(&lock)
         completedSegmentsByFile.removeAll()
@@ -171,15 +184,20 @@ final class DownloadTaskItem: Identifiable, ObservableObject {
     let id = UUID()
     let bvid: String
     let cid: Int
+    let epId: Int?
     let title: String
     let pageTitle: String?
     let coverURL: URL?
-    let quality: BiliQualityOption
+    @Published var quality: BiliQualityOption
     let destinationDirectory: URL
     let platform: VideoPlatform
     let checkpointStore = SegmentCheckpointStore()
 
     @Published var status: TaskStatus = .queued
+    @Published var completedFileSizeBytes: Int64 = 0
+    var savedProgress: Double = 0
+    var savedCompletedBytes: Int64 = 0
+    var savedTotalBytes: Int64 = 0
     var activeTask: Task<Void, Never>?
 
     var tempDirectoryURL: URL {
@@ -189,6 +207,7 @@ final class DownloadTaskItem: Identifiable, ObservableObject {
     init(
         bvid: String,
         cid: Int,
+        epId: Int? = nil,
         title: String,
         pageTitle: String?,
         coverURL: URL?,
@@ -198,6 +217,7 @@ final class DownloadTaskItem: Identifiable, ObservableObject {
     ) {
         self.bvid = bvid
         self.cid = cid
+        self.epId = epId
         self.title = title
         self.pageTitle = pageTitle
         self.coverURL = coverURL
